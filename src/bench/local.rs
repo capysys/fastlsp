@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{
-    default_global_config_path, find_executable_in_dir, load_global_config, parse_repo_config,
-    resolve_in_path, resolve_server, SearchPath,
+    default_global_config_path, load_global_config, load_repo_config, resolve_server, tool_command,
+    GlobalConfig, SearchPath,
 };
 use crate::daemon::root::Language;
 use crate::error::Result;
@@ -79,11 +79,12 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
 
     if let Some(repo) = &detected {
         // 1. Measure CLI compiler / type-checker if installed.
-        if let Some((display_cmd, exe, args)) = detect_cold_checker(repo.language, &repo.root) {
+        let global_cfg = load_global_config(&default_global_config_path()).unwrap_or_default();
+        if let Some((display_cmd, mut checker)) =
+            detect_cold_checker(repo.language, &repo.root, &global_cfg)
+        {
             cold_cli_available = true;
-            let mut checker = Command::new(exe);
             checker
-                .args(args)
                 .current_dir(&repo.root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -100,8 +101,7 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
         }
 
         // 2. Measure warm `fastlsp check` if LSP is installed and a target source file exists.
-        let global_cfg = load_global_config(&default_global_config_path()).unwrap_or_default();
-        let repo_cfg = load_repo_config_best_effort(&repo.root, &global_cfg);
+        let repo_cfg = load_repo_config(&repo.root, &global_cfg).ok().flatten();
         if let Ok(resolved) = resolve_server(
             repo.language,
             &repo.root,
@@ -397,48 +397,20 @@ fn default_cold_checker_label(lang: Language) -> &'static str {
 fn detect_cold_checker(
     lang: Language,
     workspace_root: &Path,
-) -> Option<(String, PathBuf, Vec<&'static str>)> {
-    match lang {
-        Language::Rust => resolve_in_path("cargo").map(|exe| {
-            (
-                "cargo check --quiet".to_string(),
-                exe,
-                vec!["check", "--quiet"],
-            )
-        }),
-        Language::TypeScript | Language::JavaScript => {
-            let nm_bin = workspace_root.join("node_modules").join(".bin");
-            let exe = find_executable_in_dir(&nm_bin, "tsc").or_else(|| resolve_in_path("tsc"))?;
-            Some(("tsc --noEmit".to_string(), exe, vec!["--noEmit"]))
-        }
-        Language::Python => {
-            let venv_dir = if cfg!(windows) {
-                workspace_root.join(".venv").join("Scripts")
-            } else {
-                workspace_root.join(".venv").join("bin")
-            };
-            for bin in ["basedpyright", "pyright"] {
-                if let Some(exe) =
-                    find_executable_in_dir(&venv_dir, bin).or_else(|| resolve_in_path(bin))
-                {
-                    return Some((bin.to_string(), exe, Vec::new()));
-                }
-            }
-            None
-        }
-        Language::Go => {
-            resolve_in_path("go").map(|exe| ("go vet ./...".to_string(), exe, vec!["vet", "./..."]))
-        }
-    }
-}
-
-fn load_repo_config_best_effort(
-    root: &Path,
-    global: &crate::daemon::registry::GlobalConfig,
-) -> Option<crate::daemon::registry::RepoConfig> {
-    let path = root.join("fastlsp.toml");
-    let raw = fs::read_to_string(path).ok()?;
-    parse_repo_config(&raw, global).ok()
+    global: &GlobalConfig,
+) -> Option<(String, Command)> {
+    let candidates: &[(&str, &[&str])] = match lang {
+        Language::Rust => &[("cargo", &["check", "--quiet"])],
+        Language::TypeScript | Language::JavaScript => &[("tsc", &["--noEmit"])],
+        Language::Python => &[("basedpyright", &[]), ("pyright", &[])],
+        Language::Go => &[("go", &["vet", "./..."])],
+    };
+    candidates.iter().find_map(|(name, args)| {
+        let mut checker = tool_command(name, lang, workspace_root, global)?;
+        checker.args(*args);
+        let label: Vec<&str> = std::iter::once(*name).chain(args.iter().copied()).collect();
+        Some((label.join(" "), checker))
+    })
 }
 
 fn measure_checker(

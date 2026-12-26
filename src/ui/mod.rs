@@ -13,7 +13,10 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::time::timeout;
 
 use crate::daemon::client::query_daemon_status_if_running;
-use crate::daemon::registry::{detect_installed_servers, resolve_in_path, ServerDetection};
+use crate::daemon::registry::{
+    default_global_config_path, detect_installed_servers, load_global_config, resolve_in_path,
+    ServerDetection,
+};
 use crate::error::Result;
 use crate::ipc::{ipc_endpoint_display, measure_rss_bytes};
 use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};
@@ -103,9 +106,12 @@ impl UiContext {
         }
 
         let cwd = self.cwd.clone();
-        let fresh = tokio::task::spawn_blocking(move || detect_installed_servers(Some(&cwd)))
-            .await
-            .unwrap_or_default();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let global = load_global_config(&default_global_config_path()).unwrap_or_default();
+            detect_installed_servers(Some(&cwd), &global)
+        })
+        .await
+        .unwrap_or_default();
 
         let mut guard = self.servers_cache.lock().await;
         *guard = Some((Instant::now(), fresh.clone()));

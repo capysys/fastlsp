@@ -14,3 +14,12 @@ Ideas that came up while fixing false cleans for 0.7.2 and were left out on purp
 - **Closed files in TypeScript projects.** The servers notice new and deleted ones with watchers of their own, and are only told to read changed ones again. Announcing support for relative patterns would leave that to fastlsp, including `node_modules`.
 - **Cargo workspaces with members outside of the workspace directory.** Files there count as external, and only a limited number of external files is kept.
 - **A short socket path by itself.** Where `$XDG_RUNTIME_DIR` or the home directory is too long for a Unix socket, a directory below `/tmp` would do, if both sides check that it belongs to the user.
+
+Left out while closing security holes for 0.8.0:
+
+- **Packages of an untrusted Python environment.** Pyright could read them through `extraPaths` without starting the interpreter, so that fewer checks are `partial`.
+- **The owner of the daemon's pipe.** Another user on Windows could create the pipe first. The client could check who owns it before it sends anything.
+- **A fixed version of `mcp-publisher`.** The workflow for the MCP registry downloads the latest one.
+- **Audits on a schedule.** `cargo audit` only runs with changes, but new advisories appear at any time.
+- **Attestations in `fastlsp update`.** It only compares checksums. Verifying a signature needs a library or the GitHub CLI.
+- **A command to trust a project**, such as `fastlsp trust`, instead of editing `config.toml`.

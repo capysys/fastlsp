@@ -309,7 +309,7 @@ fn configuration_is_answered_per_section() {
     wait_until("configuration response", || {
         workspace.state("responses").ends_with('\n')
     });
-    assert_eq!(workspace.state("responses"), "[{},true,null]\n");
+    assert_eq!(workspace.state("responses"), "[{},false,null]\n");
 }
 
 // --- Connections -------------------------------------------------------------
@@ -350,10 +350,11 @@ fn requests_on_one_connection_are_answered_as_they_finish() {
             params,
             client_path: None,
         };
+        let params = json!({ "file": file, "workspace_root": workspace.root() });
         for request in [
-            request(7, "lsp/outline", json!({ "file": file })),
+            request(7, "lsp/outline", params.clone()),
             request(8, "daemon/status", json!({})),
-            request(9, "lsp/check", json!({ "file": file })),
+            request(9, "lsp/check", params),
         ] {
             write_frame(&mut stream, &request).await.expect("send");
         }
@@ -518,7 +519,8 @@ impl Mcp {
 #[cfg(windows)]
 fn windows_npm_launcher_runs_without_a_shell() {
     let workspace = Workspace::new("echo");
-    let bin = workspace.root().join("node_modules").join(".bin");
+    let bin = workspace.outside("node_modules").join(".bin");
+    std::fs::create_dir_all(&bin).expect("create bin dir");
     // A launcher as written by npm, with the scripted server standing in for `node`.
     let launcher = concat!(
         "@ECHO off\r\n",
@@ -542,7 +544,10 @@ fn windows_npm_launcher_runs_without_a_shell() {
 
     let file = workspace.write("main.ts", "export const a = 1;\n");
     let daemon = Daemon::new();
-    assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 1"]);
+    let request = daemon.start_from(Some(&bin), "lsp/check", json!({ "file": file }));
+    let response = daemon.runtime.block_on(request).expect("request task");
+    let summary = serde_json::from_value(response.result.expect("result")).expect("summary");
+    assert_eq!(messages(&summary), ["main.ts from server 1"]);
     // The tracked process is the server itself and not a `cmd.exe` wrapping it.
     let pids: Vec<String> = daemon.server_pids().iter().map(u32::to_string).collect();
     assert_eq!(pids, [workspace.state("pid")]);

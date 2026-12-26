@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -13,11 +13,13 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::time::{sleep, timeout};
 
+use crate::daemon::files::read_text_within;
 use crate::daemon::logger::FileLogger;
 use crate::daemon::registry::ResolvedServer;
 use crate::daemon::root::Language;
 use crate::daemon::sync::FileChangeType;
-use crate::error::{FastLspError, Result};
+use crate::daemon::trust::WithheldTools;
+use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::processes::ProcessTree;
 use crate::lsp::compiler::{CompilerLog, SharedCompilerState, LOG_ENV, RUST_ANALYZER};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
@@ -26,6 +28,7 @@ use crate::lsp::readiness::{
     ProgressTracker, ReadinessSignal, ServerReadiness, SERVER_STATUS_CAPABILITY,
     SERVER_STATUS_METHOD,
 };
+use crate::lsp::untrusted::{initialization_options, python_problem, typescript_problem};
 use crate::lsp::uri::{normalize_uri, uri_to_path};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
@@ -180,12 +183,12 @@ pub fn default_initialization_options(language: Language) -> Value {
     }
 }
 
-/// Builds the settings tree that `workspace/configuration` requests are answered from.
+/// Builds the settings tree that `workspace/configuration` requests are answered from. `options`
+/// are those that the server got when it was initialized.
 ///
 /// Rust and Go servers read the content of their settings section as initialization
 /// options, while the options for the other servers already start at the top level.
-pub fn workspace_settings(language: Language) -> Value {
-    let options = default_initialization_options(language);
+pub fn workspace_settings(language: Language, options: Value) -> Value {
     match language {
         Language::Rust => json!({ "rust-analyzer": options }),
         Language::Go => json!({ "gopls": options }),
@@ -291,10 +294,9 @@ pub async fn read_lsp_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<O
 type ServerRequestHandler = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 /// Pre-registered handlers for server-to-client LSP requests (registered BEFORE `initialize`).
-pub fn build_default_server_handlers(language: Language) -> HashMap<String, ServerRequestHandler> {
+fn build_server_handlers(settings: Value) -> HashMap<String, ServerRequestHandler> {
     let mut map: HashMap<String, ServerRequestHandler> = HashMap::new();
 
-    let settings = workspace_settings(language);
     map.insert(
         "workspace/configuration".to_string(),
         Arc::new(move |params: &Value| {
@@ -532,6 +534,11 @@ pub struct LspClient {
     logger: FileLogger,
     language: Language,
     compiler: SharedCompilerState,
+    /// Directory whose files are part of the workspace.
+    diagnostics_root: PathBuf,
+    withheld: Option<WithheldTools>,
+    /// Version that `tsserver` reported, or `None` if it does not tell.
+    typescript_version: OnceLock<Option<String>>,
 }
 
 impl LspClient {
@@ -548,8 +555,20 @@ impl LspClient {
         language: Language,
         logger: FileLogger,
     ) -> Result<Self> {
-        let (program, args) = server.launch_command();
+        let (options, (program, args)) = {
+            let server = server.clone();
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, FastLspError>((
+                    initialization_options(&server, language)?,
+                    server.launch_command(),
+                ))
+            })
+            .await
+            .map_err(DaemonError::BackgroundTask)??
+        };
         let mut cmd = Command::new(&program);
+        // The daemon may have been started by hand, with all variables of the user.
+        cmd.env_clear().envs(server.environment.iter().cloned());
         if let Some(path) = &server.path_env {
             cmd.env("PATH", path);
         }
@@ -597,7 +616,7 @@ impl LspClient {
         });
 
         // Pre-register server-to-client request handlers BEFORE sending `initialize`.
-        let server_handlers = build_default_server_handlers(language);
+        let server_handlers = build_server_handlers(workspace_settings(language, options.clone()));
 
         // Dedicated async stderr drain task -> writes exclusively to FileLogger (never stdout).
         let stderr_logger = logger.clone();
@@ -675,19 +694,23 @@ impl LspClient {
             logger,
             language,
             compiler: SharedCompilerState::default(),
+            diagnostics_root: diagnostics_root.to_path_buf(),
+            withheld: server.withheld.clone(),
+            typescript_version: OnceLock::new(),
         };
 
-        let init_result = client
-            .initialize(workspace_root)
-            .await
-            .map_err(|err| match err {
-                // A server that cannot even start is a hard failure, not a session to retry.
-                FastLspError::ServerExited(reason) => FastLspError::Protocol(format!(
-                    "language server '{}' exited during initialization: {reason}",
-                    server.executable.display()
-                )),
-                other => other,
-            })?;
+        let init_result =
+            client
+                .initialize(workspace_root, options)
+                .await
+                .map_err(|err| match err {
+                    // A server that cannot even start is a hard failure, not a session to retry.
+                    FastLspError::ServerExited(reason) => FastLspError::Protocol(format!(
+                        "language server '{}' exited during initialization: {reason}",
+                        server.executable.display()
+                    )),
+                    other => other,
+                })?;
         client.capabilities = ServerCapabilities::from_initialize_result(&init_result);
         client.initialized_at = Instant::now();
         Ok(client)
@@ -791,7 +814,7 @@ impl LspClient {
         }
     }
 
-    async fn initialize(&self, workspace_root: &Path) -> Result<Value> {
+    async fn initialize(&self, workspace_root: &Path, options: Value) -> Result<Value> {
         let root_uri = crate::lsp::uri::path_to_uri(workspace_root)?;
         let root_name = workspace_root
             .file_name()
@@ -809,7 +832,7 @@ impl LspClient {
                 "uri": root_uri,
                 "name": root_name
             }],
-            "initializationOptions": default_initialization_options(self.language),
+            "initializationOptions": options,
             "capabilities": {
                 "window": {
                     "workDoneProgress": true
@@ -1171,6 +1194,55 @@ impl LspClient {
         Ok(())
     }
 
+    /// Returns why results differ from those of the tools that the project brings along, if the
+    /// user does not trust these.
+    pub(crate) async fn withheld_tools_problem(&self) -> Result<Option<String>> {
+        let Some(withheld) = self.withheld.clone() else {
+            return Ok(None);
+        };
+        let find: Box<dyn FnOnce() -> Option<String> + Send> = match self.language {
+            Language::Python => Box::new(move || python_problem(&withheld)),
+            Language::TypeScript | Language::JavaScript => {
+                let used = self.tsserver_version().await?;
+                Box::new(move || typescript_problem(&withheld, used.as_deref()))
+            }
+            Language::Rust | Language::Go => return Ok(None),
+        };
+        // Looks at the file system every time, because packages may be installed at any time.
+        Ok(tokio::task::spawn_blocking(find)
+            .await
+            .map_err(DaemonError::BackgroundTask)?)
+    }
+
+    async fn tsserver_version(&self) -> Result<Option<String>> {
+        if let Some(version) = self.typescript_version.get() {
+            return Ok(version.clone());
+        }
+        if !self.capabilities.tsserver_requests {
+            return Ok(None);
+        }
+        let status = self
+            .request(
+                "workspace/executeCommand",
+                json!({
+                    "command": TSSERVER_REQUEST_COMMAND,
+                    "arguments": ["status", {}]
+                }),
+            )
+            .await;
+        let version = match status {
+            Err(FastLspError::ServerExited(reason)) => {
+                return Err(FastLspError::ServerExited(reason))
+            }
+            // Another attempt may work.
+            Err(FastLspError::Timeout(_)) => return Ok(None),
+            status => status
+                .ok()
+                .and_then(|status| status["body"]["version"].as_str().map(str::to_string)),
+        };
+        Ok(self.typescript_version.get_or_init(|| version).clone())
+    }
+
     /// Returns why `tsserver` does not check `uri` like the compiler would, if it knows.
     ///
     /// It goes on with default options where `tsc` reports an invalid configuration, so errors
@@ -1207,10 +1279,10 @@ impl LspClient {
         // Problems are only listed for the exact file asked about, so configurations that this one
         // extends have to be asked about by name. The list of files ends with them.
         let mut configs = vec![config.to_string()];
-        let path = config.to_string();
-        let extends = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-            .await
-            .is_ok_and(|text| text.is_ok_and(|text| text.contains("extends")));
+        let (root, path) = (self.diagnostics_root.clone(), PathBuf::from(config));
+        let text = tokio::task::spawn_blocking(move || read_text_within(&root, &path)).await;
+        // Without its text, asking is the only way to find out.
+        let extends = !matches!(text, Ok(Ok(text)) if !text.contains("extends"));
         if extends {
             let files = ask(
                 "projectInfo",
@@ -1564,9 +1636,13 @@ mod tests {
         assert!(!no_save.text_document_sync.save);
     }
 
+    fn settings(language: Language) -> Value {
+        workspace_settings(language, default_initialization_options(language))
+    }
+
     #[test]
     fn default_server_handlers_pre_registered_for_core_methods() {
-        let handlers = build_default_server_handlers(Language::Rust);
+        let handlers = build_server_handlers(settings(Language::Rust));
         assert!(handlers.contains_key("workspace/configuration"));
         assert!(handlers.contains_key("client/registerCapability"));
         assert!(handlers.contains_key("window/workDoneProgress/create"));
@@ -1587,9 +1663,8 @@ mod tests {
                 .iter()
                 .map(|section| json!({ "scopeUri": "file:///repo", "section": section }))
                 .collect();
-            build_default_server_handlers(language)["workspace/configuration"](
-                &json!({ "items": items }),
-            )
+            let handlers = build_server_handlers(settings(language));
+            handlers["workspace/configuration"](&json!({ "items": items }))
         };
 
         let python = default_initialization_options(Language::Python);
@@ -1631,7 +1706,7 @@ mod tests {
             json!([default_initialization_options(Language::Go)])
         );
 
-        let settings = workspace_settings(Language::TypeScript);
+        let settings = settings(Language::TypeScript);
         let auto_imports = &settings["preferences"]["includePackageJsonAutoImports"];
         assert_eq!(
             ask(

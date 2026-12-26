@@ -1,15 +1,14 @@
 //! Path confinement and synchronization of requested files with their language server.
 
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::session::SessionLease;
 use super::{lock, DaemonState};
+use crate::daemon::files::read_source_text;
 use crate::daemon::root::{
-    confine_path_to_workspace, is_path_within_root, resolve_workspace, resolve_workspace_root,
-    Language,
+    confine_path_to_workspace, is_path_within_root, resolve_workspace, Language,
 };
-use crate::daemon::sync::{read_source_text, FileSnapshot, SyncAction};
+use crate::daemon::sync::{FileSnapshot, SyncAction};
 use crate::error::{FastLspError, Result};
 
 /// A document the language server has received, ready to be queried.
@@ -41,10 +40,10 @@ impl DaemonState {
     pub(super) async fn ensure_synced_file(
         &self,
         file_path: &Path,
-        workspace_root: Option<&Path>,
+        workspace_root: &Path,
         client_path: Option<&str>,
     ) -> Result<SyncedDocument> {
-        let canonical_file = match confine_daemon_file_path(file_path, workspace_root) {
+        let canonical_file = match confine_path_to_workspace(file_path, workspace_root) {
             Err(err @ FastLspError::FileNotFound(_)) => {
                 // The requested file is gone, and a server may still have it open.
                 self.close_deleted_documents();
@@ -138,67 +137,5 @@ impl DaemonState {
                 }
             });
         }
-    }
-}
-
-/// Validates and canonicalizes a daemon RPC file path, confining it against either the
-/// caller-supplied `workspace_root` or the workspace enclosing the path's apparent parent.
-pub fn confine_daemon_file_path(
-    file_path: &Path,
-    workspace_root: Option<&Path>,
-) -> Result<PathBuf> {
-    if let Some(root) = workspace_root {
-        return confine_path_to_workspace(file_path, root);
-    }
-
-    if file_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(FastLspError::SecurityPolicy(format!(
-            "path '{}' contains parent-directory traversal outside a declared workspace root",
-            file_path.display()
-        )));
-    }
-
-    if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(apparent_root) = resolve_workspace_root(parent) {
-            return confine_path_to_workspace(file_path, &apparent_root);
-        }
-    }
-
-    fs::canonicalize(file_path).map_err(|err| FastLspError::file_access(file_path, err))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn daemon_file_confinement_rejects_traversal_and_outside_paths() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("ws");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-
-        let valid = ws.join("src").join("main.rs");
-        fs::write(&valid, "fn main() {}").unwrap();
-        let secret = outside.join("secret.rs");
-        fs::write(&secret, "fn secret() {}").unwrap();
-
-        let confined = confine_daemon_file_path(&valid, Some(&ws)).unwrap();
-        assert_eq!(confined, fs::canonicalize(&valid).unwrap());
-
-        let err_out = confine_daemon_file_path(&secret, Some(&ws)).unwrap_err();
-        assert!(matches!(err_out, FastLspError::SecurityPolicy(_)));
-
-        let err_rel =
-            confine_daemon_file_path(Path::new("../../etc/passwd"), Some(&ws)).unwrap_err();
-        assert!(matches!(err_rel, FastLspError::SecurityPolicy(_)));
-
-        let err_no_root =
-            confine_daemon_file_path(Path::new("../outside/secret.rs"), None).unwrap_err();
-        assert!(matches!(err_no_root, FastLspError::SecurityPolicy(_)));
     }
 }

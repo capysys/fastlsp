@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod cli;
 pub mod daemon;
+pub mod environment;
 pub mod error;
 pub mod install;
 pub mod ipc;

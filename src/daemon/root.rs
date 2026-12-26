@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::files::{read_file, read_text_within};
 use crate::error::{FastLspError, Result};
 
 /// Supported primary language families managed by the daemon.
@@ -180,6 +181,13 @@ pub fn language_root(dir: &Path, language: Language) -> PathBuf {
         .unwrap_or_else(|| dir.to_path_buf())
 }
 
+/// Largest `.git` or `HEAD` file that is read. Both consist of a single line.
+const MAX_GIT_FILE_BYTES: u64 = 64 * 1024;
+
+fn read_git_file(path: &Path) -> Option<String> {
+    String::from_utf8(read_file(path, MAX_GIT_FILE_BYTES).ok()?).ok()
+}
+
 /// Returns the closest ancestor of `dir`, or `dir` itself, that is the root of a git
 /// checkout.
 pub fn enclosing_checkout(dir: &Path) -> Option<&Path> {
@@ -218,9 +226,11 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
 /// Members that such a manifest excludes are not recognized. For them, the result is only a
 /// directory that contains more than necessary.
 pub fn cargo_workspace_root(package_root: &Path) -> PathBuf {
+    let checkout = enclosing_checkout(package_root);
     let mut found = package_root;
     for ancestor in package_root.ancestors() {
-        let manifest = fs::read_to_string(ancestor.join("Cargo.toml")).unwrap_or_default();
+        let root = checkout.unwrap_or(ancestor);
+        let manifest = read_text_within(root, &ancestor.join("Cargo.toml")).unwrap_or_default();
         if manifest
             .lines()
             .any(|line| line.trim_start().starts_with("[workspace"))
@@ -246,12 +256,18 @@ pub fn detect_git_worktree(start_dir: &Path) -> Option<GitWorktreeInfo> {
             });
         }
         if dot_git.is_file() {
-            if let Ok(contents) = fs::read_to_string(&dot_git) {
+            if let Some(contents) = read_git_file(&dot_git) {
                 if let Some(raw_gitdir) = parse_gitdir_pointer(&contents) {
                     let resolved = if Path::new(raw_gitdir).is_absolute() {
                         PathBuf::from(raw_gitdir)
                     } else {
                         ancestor.join(raw_gitdir)
+                    };
+                    // Anybody can write such a file, and the target is about to be opened.
+                    let resolved = if leads_off_disk(&resolved, ancestor) {
+                        dot_git
+                    } else {
+                        resolved
                     };
                     return Some(GitWorktreeInfo {
                         worktree_root: canonicalize_best_effort(ancestor),
@@ -310,9 +326,7 @@ impl GitHeadWatcher {
     /// Initializes a watcher for the workspace containing `start_dir`.
     pub fn for_workspace(start_dir: &Path) -> Option<Self> {
         let head_path = resolve_git_head_path(start_dir)?;
-        let initial = fs::read_to_string(&head_path)
-            .ok()
-            .map(|s| s.trim().to_string());
+        let initial = read_git_file(&head_path).map(|s| s.trim().to_string());
         Some(Self {
             head_path,
             last_head: initial,
@@ -326,9 +340,7 @@ impl GitHeadWatcher {
 
     /// Reads `HEAD` and returns `Some(BranchSwitch)` if the ref or commit changed.
     pub fn check_changed(&mut self) -> Option<BranchSwitch> {
-        let current = fs::read_to_string(&self.head_path)
-            .ok()
-            .map(|s| s.trim().to_string())?;
+        let current = read_git_file(&self.head_path).map(|s| s.trim().to_string())?;
         let previous = self.last_head.replace(current.clone());
         match previous {
             Some(prev) if prev != current => Some(BranchSwitch {
@@ -411,6 +423,7 @@ pub fn confine_path_to_workspace(requested: &Path, workspace_root: &Path) -> Res
 /// - Relative traversal escapes (e.g., `../../etc/passwd`)
 /// - Symlinks resolving outside `workspace_root`
 /// - Absolute paths outside `workspace_root`
+/// - Windows paths and links to network shares and devices, without opening them
 pub fn confine_path_in_workspace(
     requested: &Path,
     base_dir: &Path,
@@ -425,6 +438,13 @@ pub fn confine_path_in_workspace(
             normalize_key_path(&canon_root),
         ))
     })?;
+
+    if leads_off_disk(&candidate, &canon_root) {
+        return Err(FastLspError::SecurityPolicy(format!(
+            "path '{}' leads to a network share or a device",
+            requested.display(),
+        )));
+    }
 
     match fs::canonicalize(&candidate) {
         Ok(canon_target) => {
@@ -493,8 +513,8 @@ fn drive_letter(path: &Path) -> Option<u8> {
     }
 }
 
-/// Broken links followed for one path before it is considered a cycle, like in the kernel.
-const MAX_BROKEN_LINKS: usize = 40;
+/// Links followed for one path before it is considered a cycle, like in the kernel.
+const MAX_LINKS: usize = 40;
 
 /// Returns where the absolute `path` would be if it existed, or `None` if that is impossible to
 /// tell. This is the case for a cycle of links, for a path or link that depends on the current
@@ -557,7 +577,7 @@ fn resolve_nonexistent_path_with(
                     resolved = existing;
                 } else if let Ok(target) = read_link(&resolved) {
                     broken_links += 1;
-                    if broken_links > MAX_BROKEN_LINKS {
+                    if broken_links > MAX_LINKS {
                         return None;
                     }
                     resolved.pop();
@@ -569,35 +589,123 @@ fn resolve_nonexistent_path_with(
     }
 }
 
+/// Returns true if opening the absolute `path` or a link on the way contacts another machine or a
+/// device. Files next to `root` are fine, wherever that is.
+///
+/// Windows signs in to every server that it opens a path on, so that it is too late to look at the
+/// result of `fs::canonicalize`. Other systems have no such paths.
+fn leads_off_disk(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        leads_off_disk_with(path, root, |link| fs::read_link(link))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, root);
+        false
+    }
+}
+
+/// Tests pass their own `read_link`, because creating links to files needs a privilege.
+#[cfg(windows)]
+fn leads_off_disk_with(
+    path: &Path,
+    root: &Path,
+    read_link: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> bool {
+    if is_off_disk(path, root) {
+        return true;
+    }
+    let Some(mut remaining) = lexically_normalize(path) else {
+        return true;
+    };
+    let mut resolved = PathBuf::new();
+    let mut links = 0;
+    loop {
+        let mut components = remaining.components();
+        let Some(component) = components.next() else {
+            return false;
+        };
+        let mut rest = components.as_path().to_path_buf();
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::Normal(_) => {
+                resolved.push(component);
+                // Does not open what the link points to.
+                if let Ok(target) = read_link(&resolved) {
+                    links += 1;
+                    if links > MAX_LINKS || is_off_disk(&target, root) {
+                        return true;
+                    }
+                    resolved.pop();
+                    rest = target.join(rest);
+                }
+            }
+        }
+        remaining = rest;
+    }
+}
+
+/// Returns true if `path` names a network share or a device other than the one `root` is on.
+#[cfg(windows)]
+fn is_off_disk(path: &Path, root: &Path) -> bool {
+    let share = |path: &Path| match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some([server, share].map(std::ffi::OsStr::to_ascii_lowercase))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => share(path) != share(root),
+        // Directories can be the mount point of a disk without a letter.
+        Prefix::Verbatim(name) => !name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("volume{"),
+        Prefix::DeviceNS(_) => true,
+    }
+}
+
 /// Returns true when `target` is equal to or strictly inside `root` by path component,
 /// normalizing Windows verbatim prefixes (`\\?\`) and Windows case-insensitivity.
 pub fn is_path_within_root(target: &Path, root: &Path) -> bool {
-    let target_clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
-        &target.to_string_lossy(),
-    ));
-    let root_clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
-        &root.to_string_lossy(),
-    ));
-
-    let root_comps: Vec<Component<'_>> = root_clean.components().collect();
-    let target_comps: Vec<Component<'_>> = target_clean.components().collect();
-
-    if target_comps.len() < root_comps.len() {
-        return false;
-    }
-
-    root_comps
-        .iter()
-        .zip(target_comps.iter())
-        .all(|(r, t)| components_equal(*r, *t))
+    let mut target = target.components();
+    root.components()
+        .all(|part| target.next().is_some_and(|t| components_equal(part, t)))
 }
 
 fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     #[cfg(windows)]
     {
-        a.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        use std::ffi::OsStr;
+        if let (Component::Prefix(a), Component::Prefix(b)) = (a, b) {
+            let plain = |prefix| match prefix {
+                Prefix::VerbatimDisk(letter) => Prefix::Disk(letter),
+                Prefix::VerbatimUNC(server, share) => Prefix::UNC(server, share),
+                other => other,
+            };
+            return match (plain(a.kind()), plain(b.kind())) {
+                (Prefix::Disk(a), Prefix::Disk(b)) => a.eq_ignore_ascii_case(&b),
+                (Prefix::UNC(a, x), Prefix::UNC(b, y)) => {
+                    let same = |a: &OsStr, b: &OsStr| a.eq_ignore_ascii_case(b);
+                    same(a, b) && same(x, y)
+                }
+                (a, b) => a == b,
+            };
+        }
+        // Not by their text, because different names can look the same if they are not Unicode.
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
     }
     #[cfg(not(windows))]
     {
@@ -635,8 +743,10 @@ fn normalize_key_path(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::lsp::uri::display_path;
 
     #[test]
     fn resolves_nested_monorepo_manifests_by_language() {
@@ -850,7 +960,7 @@ mod tests {
     }
 
     /// Creates a directory link, or returns false if this system does not permit it.
-    fn link_dir(target: &Path, link: &Path) -> bool {
+    pub(crate) fn link_dir(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         return std::os::unix::fs::symlink(target, link).is_ok();
         // Junctions need no privileges, but only take absolute paths.
@@ -859,7 +969,7 @@ mod tests {
             || std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "mklink", "/J"])
                 // Slashes introduce options.
-                .args([link, target].map(|path| path.to_string_lossy().replace('/', r"\")))
+                .args([link, target].map(|path| display_path(path).replace('/', r"\")))
                 .output()
                 .is_ok_and(|output| output.status.success());
     }
@@ -884,6 +994,91 @@ mod tests {
         fs::create_dir_all(real.join("outside")).unwrap();
         let alias = tmp.join("alias");
         link_dir(&real, &alias).then_some((real, alias))
+    }
+
+    /// Asserts whether opening `path` in `C:\ws` would leave the disk, if `links` exist.
+    #[cfg(windows)]
+    #[track_caller]
+    fn assert_off_disk(path: &str, links: &[(&str, &str)], expected: bool) {
+        let read_link = |link: &Path| {
+            let link = display_path(link);
+            assert!(!link.starts_with(r"\\"), "{link} was looked at");
+            links
+                .iter()
+                .find(|(name, _)| *name == link)
+                .map(|(_, target)| PathBuf::from(target))
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        };
+        let off_disk = leads_off_disk_with(Path::new(path), Path::new(r"C:\ws"), read_link);
+        assert_eq!(off_disk, expected, "{path}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_and_device_paths_are_recognized_without_opening_them() {
+        for path in [
+            r"\\server\share\a.ts",
+            "//server/share/a.ts",
+            r"\\?\UNC\server\share\a.ts",
+            r"\\.\pipe\a.ts",
+            r"\\.\C:\ws\a.ts",
+            r"\\?\pipe\a.ts",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\a.ts",
+        ] {
+            assert_off_disk(path, &[], true);
+        }
+        let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.ts";
+        for path in [r"C:\ws\a.ts", r"\\?\C:\ws\a.ts", r"D:\x\..\a.ts", volume] {
+            assert_off_disk(path, &[], false);
+        }
+
+        let links = [
+            (r"C:\ws\share", r"\\server\share"),
+            (r"C:\ws\one", "two"),
+            (r"C:\ws\two", r"..\ws\share\sub"),
+            (r"C:\ws\src", r"C:\ws\lib"),
+            (r"C:\ws\cycle", "cycle"),
+        ];
+        for name in [
+            "share",
+            "share/a.ts",
+            "one/a.ts",
+            "src/../two",
+            "cycle/a.ts",
+        ] {
+            assert_off_disk(&format!(r"C:\ws\{name}"), &links, true);
+        }
+        assert_off_disk(r"C:\ws\src\a.ts", &links, false);
+        // The name of the link is removed again before anything is opened.
+        assert_off_disk(r"C:\ws\share\..\a.ts", &links, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspaces_on_a_share_only_reach_that_share() {
+        let root = Path::new(r"\\server\share\ws");
+        let is_off = |path: &str| is_off_disk(Path::new(path), root);
+        assert!(!is_off(r"\\SERVER\Share\other"));
+        assert!(!is_off(r"\\?\UNC\server\share\ws"));
+        assert!(is_off(r"\\server\private\a.ts"));
+        assert!(is_off(r"\\other\share\ws"));
+        assert!(is_off(r"\\.\pipe\a.ts"));
+
+        assert!(is_path_within_root(
+            Path::new(r"\\?\UNC\Server\share\ws\a"),
+            root
+        ));
+        assert!(!is_path_within_root(Path::new(r"\\server\share\ws2"), root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_only_look_the_same_are_told_apart() {
+        use std::os::windows::ffi::OsStringExt;
+        let [a, b] = [0xd800, 0xd801]
+            .map(|unit| Path::new(r"C:\").join(std::ffi::OsString::from_wide(&[unit])));
+        assert!(is_path_within_root(&a.join("x"), &a));
+        assert!(!is_path_within_root(&b, &a));
     }
 
     #[test]

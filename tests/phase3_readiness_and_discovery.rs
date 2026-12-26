@@ -72,8 +72,8 @@ const TESTS: &[(&str, fn())] = &[
         status_is_an_alias_of_the_daemon_option,
     ),
     (
-        "doctor_reports_servers_of_the_workspace",
-        doctor_reports_servers_of_the_workspace,
+        "doctor_reports_installed_servers",
+        doctor_reports_installed_servers,
     ),
 ];
 
@@ -429,7 +429,7 @@ fn status_is_an_alias_of_the_daemon_option() {
     }
 }
 
-fn doctor_reports_servers_of_the_workspace() {
+fn doctor_reports_installed_servers() {
     let workspace = Workspace::python("echo");
     let cli = Cli::new(&workspace);
     let doctor = cli.run(&["doctor", "--json"]);
@@ -443,8 +443,5 @@ fn doctor_reports_servers_of_the_workspace() {
         .expect("pyright");
     assert_eq!(pyright["installed"], true);
     let path = pyright["resolved_path"].as_str().expect("path");
-    assert!(path.contains(".venv"), "{path}");
-
-    let doctor = cli.run(&["doctor"]);
-    assert!(stdout(&doctor).contains("[workspace virtual environment]"));
+    assert!(path.contains("pyright-langserver"), "{path}");
 }

@@ -31,7 +31,6 @@ pub use self::config::{
     INDEXING_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS, MAX_INDEXING_TIMEOUT_SECS, MAX_MAX_SERVERS,
     MAX_SERVERS_ENV_VAR, MIN_IDLE_TIMEOUT_SECS,
 };
-pub use self::documents::confine_daemon_file_path;
 pub use self::handlers::ActiveWorkspaceInfo;
 pub use self::lifecycle::run_foreground_daemon;
 pub use self::pool::WorkspaceLru;

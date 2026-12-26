@@ -1,10 +1,10 @@
 //! Shared parts of the end-to-end suites that run against a scripted language server.
 //!
 //! The daemon starts language servers as child processes, so a test binary plays both roles:
-//! each test workspace exposes it under the name of a real server, usually as
-//! `node_modules/.bin/vtsls`, and when started with `--stdio` it speaks LSP instead of
-//! running tests. That needs no external runtime and behaves the same on every platform, but
-//! requires a custom `main` (`harness = false`).
+//! it is installed under the names of real servers in a directory on the `PATH`, and when
+//! started with `--stdio` it speaks LSP instead of running tests. That needs no external
+//! runtime and behaves the same on every platform, but requires a custom `main`
+//! (`harness = false`).
 
 // Every suite uses a different subset.
 #![allow(dead_code)]
@@ -22,12 +22,38 @@ use fastlsp::daemon::server::{DaemonConfig, DaemonState};
 use fastlsp::ipc::{IpcRequest, IpcResponse};
 use fastlsp::lsp::diagnostics::DiagnosticsSummary;
 use fastlsp::lsp::settle::WaitLimits;
+use fastlsp::lsp::uri::display_path;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 /// Runs `tests` like the default harness would, or the language server if started as one.
 pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(trace) = std::env::var_os("FASTLSP_TEST_TRACE") {
+        // Installed under the name of a program that must not be run.
+        let this = std::env::current_exe().expect("test binary path");
+        if this.file_stem().is_some_and(|name| name == "cargo") {
+            fs::write(trace, args.join(" ")).expect("write trace");
+            return ExitCode::FAILURE;
+        }
+    }
+    if args == ["--start-daemon"] {
+        // This binary also stands in for the daemon, to see what a real one is given.
+        let this = std::env::current_exe().expect("test binary path");
+        #[cfg(windows)]
+        fastlsp::ipc::windows::spawn_detached_daemon(&this).expect("start daemon");
+        #[cfg(unix)]
+        fastlsp::ipc::unix::spawn_detached_daemon(&this).expect("start daemon");
+        return ExitCode::SUCCESS;
+    }
+    if args == ["daemon", "--foreground"] {
+        let dump = std::env::var_os("FASTLSP_TEST_DUMP").expect("dump file");
+        // Readers never see a part of it.
+        let unfinished = Path::new(&dump).with_extension("tmp");
+        fs::write(&unfinished, environment()).expect("write environment");
+        fs::rename(unfinished, dump).expect("publish environment");
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|arg| arg == "--version") {
         // Asked of `rust-analyzer` to tell it from an unusable `rustup` proxy.
         println!("fake-server 1.0.0");
@@ -67,6 +93,7 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
         }
         previous = arg;
     }
+    let _installation = install_servers();
     let running: Vec<_> = tests
         .iter()
         .filter(|(name, _)| filter.is_none_or(|f| name.contains(f.as_str())))
@@ -94,32 +121,88 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The environment of this process, one variable per line.
+fn environment() -> String {
+    std::env::vars_os()
+        .map(|(name, value)| format!("{}={}\n", name.to_string_lossy(), value.to_string_lossy()))
+        .collect()
+}
+
+/// Puts the scripted server on the `PATH` like a globally installed one, and hides the
+/// configuration of the user. Both end with the returned directory.
+fn install_servers() -> TempDir {
+    let dir = TempDir::new().expect("create installation");
+    let bin = dir.path().join("bin");
+    for name in ["vtsls", "pyright-langserver"] {
+        install_server(&bin, name, None);
+    }
+    let config = dir.path().join("config");
+    fs::create_dir_all(&config).expect("create config dir");
+    let own_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(bin).chain(std::env::split_paths(&own_path));
+    // No other thread is running yet that could read the environment.
+    std::env::set_var("PATH", std::env::join_paths(path).expect("join PATH"));
+    std::env::set_var("APPDATA", &config);
+    std::env::set_var("XDG_CONFIG_HOME", &config);
+    dir
+}
+
+/// Installs a launcher for this binary, which adds the argument that not all servers are
+/// started with. It first creates the file `trace`, if any, to show that it was run.
+pub fn install_server(bin: &Path, name: &str, trace: Option<&Path>) -> PathBuf {
+    fs::create_dir_all(bin).expect("create bin dir");
+    let this = std::env::current_exe().expect("test binary path");
+    #[cfg(windows)]
+    {
+        let trace = trace.map_or(String::new(), |path| {
+            format!("@echo x> \"{}\"\r\n", display_path(path))
+        });
+        let path = bin.join(name).with_extension("cmd");
+        let launcher = format!("{trace}@\"{}\" --stdio %*\r\n", this.display());
+        fs::write(&path, launcher).expect("install server");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let trace = trace.map_or(String::new(), |path| {
+            format!("echo x > '{}'\n", path.display())
+        });
+        let path = bin.join(name);
+        let launcher = format!(
+            "#!/bin/sh\n{trace}exec '{}' --stdio \"$@\"\n",
+            this.display()
+        );
+        fs::write(&path, launcher).expect("install server");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make executable");
+        path
+    }
+}
+
 // --- Fixtures ----------------------------------------------------------------
 
 /// Temporary project whose language server is this test binary.
 pub struct Workspace {
-    _dir: TempDir,
+    /// Contains the workspace and, next to it, whatever must not be a part of it.
+    dir: TempDir,
     root: PathBuf,
 }
 
 impl Workspace {
-    /// TypeScript project with a local `vtsls`.
+    /// TypeScript project checked with `vtsls`.
     pub fn new(behavior: &str) -> Self {
         let workspace = Self::empty(behavior);
         workspace.write("tsconfig.json", "{}\n");
         // Select the fake explicitly in case the user prefers another server.
         workspace.write("fastlsp.toml", "[servers.typescript]\npreset = \"vtsls\"\n");
-        workspace.install_server("node_modules/.bin", "vtsls");
         workspace
     }
 
-    /// Python project with `pyright` in its virtual environment.
+    /// Python project checked with `pyright`.
     pub fn python(behavior: &str) -> Self {
         let workspace = Self::empty(behavior);
         workspace.write("pyproject.toml", "[project]\nname = \"demo\"\n");
         workspace.write("fastlsp.toml", "[servers.python]\npreset = \"pyright\"\n");
-        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
-        workspace.install_server(&format!(".venv/{bin}"), "pyright-langserver");
         workspace
     }
 
@@ -131,40 +214,25 @@ impl Workspace {
             "fastlsp.toml",
             "[servers.rust]\npreset = \"rust-analyzer\"\n",
         );
-        let bin = workspace.install_server("node_modules/tools", "rust-analyzer");
+        let bin = workspace.outside("tools");
+        install_server(&bin, "rust-analyzer", None);
         (workspace, bin)
     }
 
     fn empty(behavior: &str) -> Self {
         let dir = TempDir::new().expect("create workspace");
-        let root = fs::canonicalize(dir.path()).expect("canonicalize workspace");
-        let workspace = Self { _dir: dir, root };
+        let root = dir.path().join("workspace");
+        fs::create_dir(&root).expect("create root");
+        let root = fs::canonicalize(root).expect("canonicalize workspace");
+        let workspace = Self { dir, root };
         fs::create_dir_all(fake_server::state_dir(workspace.root())).expect("create state dir");
         workspace.set_state("behavior", behavior);
         workspace
     }
 
-    /// Installs a launcher for this binary, which adds the argument that not all servers are
-    /// started with.
-    fn install_server(&self, dir: &str, name: &str) -> PathBuf {
-        let bin = self.root().join(dir);
-        fs::create_dir_all(&bin).expect("create bin dir");
-        let this = std::env::current_exe().expect("test binary path");
-        #[cfg(windows)]
-        {
-            // The same kind of launcher npm installs.
-            let launcher = format!("@\"{}\" --stdio %*\r\n", this.display());
-            fs::write(bin.join(name).with_extension("cmd"), launcher).expect("install server");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = bin.join(name);
-            let launcher = format!("#!/bin/sh\nexec '{}' --stdio \"$@\"\n", this.display());
-            fs::write(&path, launcher).expect("install server");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make executable");
-        }
-        bin
+    /// Returns a path next to the workspace.
+    pub fn outside(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
     }
 
     pub fn root(&self) -> &Path {
@@ -261,8 +329,25 @@ impl Daemon {
         self.start_from(None, method, params)
     }
 
-    /// Sends a request in the background as a client with the given `PATH`.
+    /// Sends a request in the background as a client with the given `PATH`. The directory of the
+    /// file is the workspace unless `params` name another one.
     pub fn start_from(
+        &self,
+        client_path: Option<&Path>,
+        method: &str,
+        mut params: Value,
+    ) -> tokio::task::JoinHandle<IpcResponse> {
+        let dir = params["file"].as_str().and_then(|f| Path::new(f).parent());
+        if let Some(dir) = dir.map(Path::to_path_buf) {
+            if params["workspace_root"].is_null() {
+                params["workspace_root"] = json!(dir);
+            }
+        }
+        self.start_exactly(client_path, method, params)
+    }
+
+    /// Like [`Self::start_from`], but sends `params` as they are.
+    pub fn start_exactly(
         &self,
         client_path: Option<&Path>,
         method: &str,
@@ -298,6 +383,11 @@ impl Daemon {
         let params = json!({ "file": file, "workspace_wide": true });
         let result = self.expect_ok("lsp/check", params);
         serde_json::from_value(result).expect("diagnostics summary")
+    }
+
+    /// What a daemon does every 15 seconds.
+    pub fn enforce_limits(&self) {
+        self.runtime.block_on(self.state.run_watchdog_tick());
     }
 
     pub fn server_pids(&self) -> Vec<u32> {
@@ -362,6 +452,25 @@ impl Cli {
             cmd.env_remove(dir);
         }
         cmd
+    }
+
+    /// Writes the global configuration of the user.
+    pub fn configure(&self, config: &str) {
+        let dir = if cfg!(windows) {
+            "fastlsp"
+        } else {
+            ".config/fastlsp"
+        };
+        let dir = self.home.path().join(dir);
+        fs::create_dir_all(&dir).expect("create config dir");
+        fs::write(dir.join("config.toml"), config).expect("write config");
+    }
+
+    pub fn trust(&self, workspace: &Path) {
+        let workspace = display_path(workspace);
+        self.configure(&format!(
+            "[security]\ntrusted_workspaces = ['{workspace}']\n"
+        ));
     }
 
     pub fn spawn(&self, args: &[&str]) -> std::process::Child {
@@ -464,6 +573,7 @@ pub mod fake_server {
     pub fn run() {
         let state = state_dir(&std::env::current_dir().expect("server working directory"));
         let behavior = fs::read_to_string(state.join("behavior")).expect("server behavior");
+        fs::write(state.join("environment"), environment()).expect("write environment");
         let mut received = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -732,6 +842,13 @@ pub mod fake_server {
                     }
                 }
                 "textDocument/references" if self.loads() => respond(id, self.references(uri)),
+                "textDocument/references" | "textDocument/definition"
+                    if self.behavior == "points-elsewhere" =>
+                {
+                    let elsewhere = fs::read_to_string(self.state.join("elsewhere"));
+                    let uri = elsewhere.expect("read URI");
+                    respond(id, json!([{ "uri": uri, "range": range(0) }]));
+                }
                 "textDocument/documentSymbol" if self.loads() => {
                     let symbol = json!({
                         "name": "shared",
@@ -776,6 +893,7 @@ pub mod fake_server {
             }
             let text = fs::read_to_string(&known).expect("known content");
             match request {
+                "status" => json!({ "version": "5.9.2" }),
                 "projectInfo" => json!({ "languageServiceDisabled": false }),
                 "reload" => json!({ "reloadFinished": true }),
                 "semanticDiagnosticsSync" if text.contains("broken") => json!([{

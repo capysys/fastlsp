@@ -72,6 +72,7 @@ pub async fn execute_context(
     let hover = extract_hover_text(resp.get("hover").unwrap_or(&Value::Null));
     let definitions = extract_definitions(
         resp.get("definition").unwrap_or(&Value::Null),
+        &workspace_root,
         cwd.as_deref(),
     );
 
@@ -125,9 +126,14 @@ pub fn extract_hover_text(hover_val: &Value) -> Option<String> {
 }
 
 /// Extracts normalized definition locations from LSP `Location | Location[] | LocationLink[]`.
-pub fn extract_definitions(def_val: &Value, cwd: Option<&Path>) -> Vec<DefinitionLocation> {
+/// Only those in `workspace_root` come with a preview.
+pub fn extract_definitions(
+    def_val: &Value,
+    workspace_root: &Path,
+    cwd: Option<&Path>,
+) -> Vec<DefinitionLocation> {
     let mut out = Vec::new();
-    let mut source = SourceLines::default();
+    let mut source = SourceLines::new(workspace_root);
     match def_val {
         Value::Object(_) => {
             if let Some(loc) = parse_definition_entry(def_val, cwd, &mut source) {
@@ -258,7 +264,7 @@ mod tests {
                 "end": { "line": 108, "character": 24 }
             }
         }]);
-        let locs = extract_definitions(&def, None);
+        let locs = extract_definitions(&def, Path::new("/repo"), None);
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].line, 109);
         assert_eq!(locs[0].column, 8);

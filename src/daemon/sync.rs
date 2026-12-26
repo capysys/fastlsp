@@ -8,6 +8,7 @@ use std::time::Instant;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::files::read_source_text;
 use crate::daemon::root::{is_source_in_output, Language};
 use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
@@ -18,19 +19,6 @@ pub const DEFAULT_MAX_OPEN_DOCUMENTS: usize = 128;
 
 /// Maximum number of distinct changed paths remembered between two requests.
 pub const MAX_PENDING_WATCHED_PATHS: usize = 8192;
-
-/// Leading bytes searched for a NUL, which source code does not contain but nearly every binary
-/// format does.
-const BINARY_PROBE_BYTES: usize = 8192;
-
-/// Reads a source file, which has to be UTF-8 text because LSP cannot transfer anything else.
-pub fn read_source_text(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|err| FastLspError::file_access(path, err))?;
-    if bytes.iter().take(BINARY_PROBE_BYTES).any(|byte| *byte == 0) {
-        return Err(FastLspError::NotText(path.to_path_buf()));
-    }
-    String::from_utf8(bytes).map_err(|_| FastLspError::NotText(path.to_path_buf()))
-}
 
 /// Identifies the content of a file.
 ///
@@ -54,7 +42,20 @@ impl ContentId {
 
     /// Returns `None` if there is no source text at `path`.
     pub fn of_file(path: &Path) -> Option<Self> {
-        read_source_text(path).ok().map(|text| Self::of(&text))
+        match read_source_text(path) {
+            Ok(text) => Some(Self::of(&text)),
+            // Different from anything that was read, and still different after most edits.
+            Err(FastLspError::FileTooLarge { .. }) => {
+                let metadata = fs::metadata(path).ok()?;
+                let mut hasher = DefaultHasher::new();
+                metadata.modified().ok().hash(&mut hasher);
+                Some(Self {
+                    hash: hasher.finish(),
+                    size: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+                })
+            }
+            Err(_) => None,
+        }
     }
 }
 

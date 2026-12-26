@@ -40,7 +40,7 @@ All boxes labeled `fastlsp`, the CLI and the daemon are the same executable with
 
 1. `src/tools/impact.rs` resolves the path and rejects it if it leaves the workspace.
 2. `src/daemon/client.rs` connects to the daemon, starts it if necessary and sends `lsp/impact` with the client's `PATH`.
-3. `src/daemon/server/documents.rs` confines the path again, finds the project and gets a session from the pool. It then forwards file changes and brings the document up to date with the disk.
+3. `src/daemon/server/documents.rs` confines the path again, to the workspace that every request has to name, finds the project and gets a session from the pool. It then forwards file changes and brings the document up to date with the disk.
 4. `src/daemon/server/handlers.rs` locates the symbol and requests its references, repeating this if the project was still loading.
 5. `src/tools/impact.rs` ranks, filters and shortens the result, and formats it as text.
 6. `src/cli.rs` prints the text, or the result as JSON with `--json`. For MCP calls, `src/mcp/stdio.rs` wraps the text in a JSON-RPC response.
@@ -98,11 +98,11 @@ A session is one running language server. Its key (`WorkspaceKey` in `src/daemon
 
 1. A `fastlsp.toml` next to the project manifest names a built-in server or an allowlisted binary. If that server is not installed, the request fails.
 2. `[presets]` in the user's global `config.toml` names a preferred built-in server. If it is not installed, the search continues.
-3. Otherwise, the first built-in server found is used, in the order of the table below. Any server installed in the project wins over all others.
+3. Otherwise, the first built-in server found is used, in the order of the table below. Any server installed in a trusted project wins over all others.
 
 Built-in servers are looked for in these places:
 
-1. The project's own tools: `.venv`, `venv` and `.conda` for Python, `node_modules/.bin` for TypeScript, JavaScript and Python, up to the root of the git repository.
+1. The project's own tools: `.venv`, `venv` and `.conda` for Python, `node_modules/.bin` for TypeScript, JavaScript and Python, up to the root of the git repository. Only directories that the user lists in `trusted_workspaces` count (`src/daemon/trust.rs`).
 2. The `PATH` of the client that sent the request.
 3. The `PATH` the daemon was started with.
 
@@ -112,6 +112,10 @@ Built-in servers are looked for in these places:
 | Python | `basedpyright`, `pyright` |
 | Rust | `rust-analyzer` |
 | Go | `gopls` |
+
+Servers in `PATH` can run programs of the project as well: TypeScript servers load its compiler and BasedPyright starts the interpreter of its virtual environment. In an untrusted project, `src/lsp/untrusted.rs` turns this off with `initializationOptions` and finds out whether that changes the result, which is then `partial`.
+
+The daemon and the servers do not inherit the environment. `src/environment.rs` picks the variables that are passed on.
 
 ## Knowing when an answer is complete
 

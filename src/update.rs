@@ -239,10 +239,15 @@ fn archive_name(tag: &str, target: &str) -> String {
     format!("fastlsp-{tag}-{target}.{ext}")
 }
 
-async fn fetch_latest_tag(limit: Duration) -> Result<String> {
+fn latest_release_request(limit: Duration) -> Command {
     let mut cmd = curl_command(limit);
     cmd.args(["-H", "Accept: application/vnd.github+json"])
         .arg(LATEST_RELEASE_URL);
+    cmd
+}
+
+async fn fetch_latest_tag(limit: Duration) -> Result<String> {
+    let cmd = latest_release_request(limit);
     let body = run_tool(cmd, "curl", limit).await.map_err(|err| {
         update_error(format!(
             "could not check GitHub for the latest release ({err}); check your connection and try again"
@@ -261,12 +266,16 @@ fn parse_latest_tag(body: &[u8]) -> Result<String> {
         .ok_or_else(|| update_error("GitHub returned an unexpected latest-release response"))
 }
 
-async fn download(tag: &str, asset: &str, dest: &Path) -> Result<()> {
+fn download_request(tag: &str, asset: &str, dest: &Path) -> Command {
     let mut cmd = curl_command(DOWNLOAD_TIMEOUT);
     cmd.arg("-o")
         .arg(dest)
         .arg(format!("{DOWNLOAD_BASE_URL}/{tag}/{asset}"));
-    run_tool(cmd, "curl", DOWNLOAD_TIMEOUT)
+    cmd
+}
+
+async fn download(tag: &str, asset: &str, dest: &Path) -> Result<()> {
+    run_tool(download_request(tag, asset, dest), "curl", DOWNLOAD_TIMEOUT)
         .await
         .map_err(|err| update_error(format!("could not download {asset} ({err})")))?;
     Ok(())
@@ -717,6 +726,42 @@ mod tests {
         ] {
             assert!(parse_latest_tag(bad).is_err());
         }
+    }
+
+    /// Compares the whole command line, so that nothing can be added to a request unnoticed.
+    #[test]
+    fn requests_go_to_the_repository_and_carry_only_the_version() {
+        let args = |cmd: Command| -> Vec<String> {
+            let args = cmd.as_std().get_args();
+            args.map(|arg| arg.to_str().unwrap().to_string()).collect()
+        };
+        let agent = format!("fastlsp/{}", crate::BINARY_VERSION);
+        let common = |max_time| {
+            let secure = ["-fsSL", "--proto", "=https", "--proto-redir", "=https"];
+            let limits = ["--connect-timeout", "10", "--max-time", max_time];
+            [&secure[..], &limits, &["-A", &agent]].concat().join(" ")
+        };
+        assert_eq!(
+            args(latest_release_request(CHECK_TIMEOUT)).join(" "),
+            format!(
+                "{} -H Accept: application/vnd.github+json \
+                 https://api.github.com/repos/capysys/fastlsp/releases/latest",
+                common("10")
+            )
+        );
+        assert_eq!(
+            args(download_request(
+                "v1.2.3",
+                CHECKSUMS_FILE,
+                Path::new("sums")
+            ))
+            .join(" "),
+            format!(
+                "{} -o sums \
+                 https://github.com/capysys/fastlsp/releases/download/v1.2.3/SHA256SUMS.txt",
+                common("300")
+            )
+        );
     }
 
     #[test]

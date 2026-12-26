@@ -3,11 +3,18 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
-use crate::daemon::root::{canonicalize_best_effort, enclosing_checkout, language_root, Language};
+use crate::daemon::files::read_text_within;
+use crate::daemon::root::{
+    canonicalize_best_effort, confine_path_to_workspace, enclosing_checkout, language_root,
+    Language,
+};
+use crate::daemon::trust::{WithheldTools, WorkspaceTrust, VENV_DIRS};
+use crate::environment;
 use crate::error::{FastLspError, Result};
 use crate::lsp::uri::strip_windows_verbatim_prefix;
 
@@ -118,10 +125,14 @@ pub fn presets_for_language(language: Language) -> Vec<&'static ServerPreset> {
 /// User-level global configuration (`~/.config/fastlsp/config.toml` or
 /// `%APPDATA%\fastlsp\config.toml`).
 ///
-/// Only the user's global configuration may allowlist custom binary paths.
+/// Only the user's global configuration may allowlist custom binary paths or trust a workspace.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub allowlisted_binaries: Vec<PathBuf>,
+    /// Directories whose own servers and tools may run, including everything below them.
+    pub trusted_workspaces: Vec<PathBuf>,
+    /// Environment variables that language servers get in addition to those known to be harmless.
+    pub pass_env: Vec<String>,
     pub preferred_presets: HashMap<String, String>,
 }
 
@@ -180,9 +191,24 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
 
     let mut cfg = GlobalConfig::default();
 
-    if let Some(arr) = doc
-        .get("security")
-        .and_then(Item::as_table)
+    let security = doc.get("security").and_then(Item::as_table);
+    if let Some(list) = security.and_then(|table| table.get("trusted_workspaces")) {
+        for dir in string_list("trusted_workspaces", list)? {
+            let dir = PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(FastLspError::Config(format!(
+                    "trusted_workspaces entry '{}' must be an absolute path",
+                    dir.display()
+                )));
+            }
+            cfg.trusted_workspaces.push(dir);
+        }
+    }
+    if let Some(list) = security.and_then(|table| table.get("pass_env")) {
+        cfg.pass_env = string_list("pass_env", list)?;
+    }
+
+    if let Some(arr) = security
         .and_then(|t| t.get("allowlisted_binaries"))
         .and_then(Item::as_array)
         .or_else(|| doc.get("allowlisted_binaries").and_then(Item::as_array))
@@ -211,6 +237,30 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
     }
 
     Ok(cfg)
+}
+
+/// Reads a list whose entries have to be strings, so that a typo does not go unnoticed.
+fn string_list(name: &str, list: &Item) -> Result<Vec<String>> {
+    let entries = list.as_array().map(|list| {
+        list.iter()
+            .map(|entry| entry.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+    });
+    entries
+        .flatten()
+        .ok_or_else(|| FastLspError::Config(format!("{name} must be a list of strings")))
+}
+
+/// Loads the `fastlsp.toml` in `manifest_root`, which has to stay in the repository, if there is
+/// one.
+pub fn load_repo_config(manifest_root: &Path, global: &GlobalConfig) -> Result<Option<RepoConfig>> {
+    let root = enclosing_checkout(manifest_root).unwrap_or(manifest_root);
+    match read_text_within(root, &manifest_root.join("fastlsp.toml")) {
+        Ok(raw) => Ok(Some(parse_repo_config(&raw, global)?)),
+        Err(FastLspError::FileNotFound(_)) => Ok(None),
+        // Ignoring it would start another server than the project asks for.
+        Err(err) => Err(err),
+    }
 }
 
 /// Validated per-language selection from a repository `fastlsp.toml`.
@@ -349,6 +399,12 @@ pub struct ResolvedServer {
     /// `PATH` to start the server with, or `None` to pass on the one of this process.
     #[serde(skip)]
     pub path_env: Option<OsString>,
+    /// The other variables to start the server with.
+    #[serde(skip)]
+    pub environment: Vec<(OsString, OsString)>,
+    /// Tools of the project that the user has not allowed to run.
+    #[serde(skip)]
+    pub withheld: Option<WithheldTools>,
 }
 
 impl ResolvedServer {
@@ -519,14 +575,11 @@ impl SearchPath {
     }
 }
 
-/// Returns the existing directories of `workspace_root` and the directories around it that
-/// may hold a server for `language`, closest first.
-///
-/// The search goes up to the root of the git checkout, so that a package of a monorepo finds
-/// tools installed for the whole repository.
-fn workspace_tool_dirs(
+/// Returns the directories below any of `dirs` that may hold a server for `language`, in the
+/// order of `dirs`.
+fn tool_dirs<'a>(
     language: Language,
-    workspace_root: &Path,
+    dirs: impl Iterator<Item = &'a PathBuf> + Clone,
 ) -> Vec<(PathBuf, ResolutionSource)> {
     // Native layout first. The other one occurs too, e.g. `bin` with MSYS2 on Windows.
     const VENV_BIN_DIRS: [&str; 2] = if cfg!(windows) {
@@ -534,21 +587,12 @@ fn workspace_tool_dirs(
     } else {
         ["bin", "Scripts"]
     };
-    let checkout_depth = enclosing_checkout(workspace_root)
-        .and_then(|checkout| workspace_root.strip_prefix(checkout).ok())
-        .map_or(0, |inner| inner.components().count());
-    let enclosing = |min_levels: usize| {
-        workspace_root
-            .ancestors()
-            .take(min_levels.max(checkout_depth + 1))
-    };
-
-    let mut dirs = Vec::new();
+    let mut found = Vec::new();
     if language == Language::Python {
-        for dir in enclosing(1) {
-            for venv in [".venv", "venv", ".conda"] {
+        for dir in dirs.clone() {
+            for venv in VENV_DIRS {
                 for bin in VENV_BIN_DIRS {
-                    dirs.push((dir.join(venv).join(bin), ResolutionSource::WorkspaceVenv));
+                    found.push((dir.join(venv).join(bin), ResolutionSource::WorkspaceVenv));
                 }
             }
         }
@@ -558,40 +602,125 @@ fn workspace_tool_dirs(
         language,
         Language::Python | Language::TypeScript | Language::JavaScript
     ) {
-        let min_levels = if language == Language::Python { 1 } else { 4 };
-        for dir in enclosing(min_levels) {
+        for dir in dirs {
             let bin = dir.join("node_modules").join(".bin");
-            dirs.push((bin, ResolutionSource::WorkspaceNodeModules));
+            found.push((bin, ResolutionSource::WorkspaceNodeModules));
         }
     }
-    dirs.retain(|(dir, _)| dir.is_dir());
-    dirs
+    found
 }
 
-/// Joins all searched directories into the `PATH` for a server.
-///
-/// Servers start tools of their own: a launcher script needs `node`, and Pyright asks the
-/// first `python` for the installed packages.
-fn join_search_path(
-    tool_dirs: &[(PathBuf, ResolutionSource)],
-    search: &SearchPath,
-) -> Option<OsString> {
-    let mut seen = HashSet::new();
-    let dirs = tool_dirs
-        .iter()
-        .chain(&search.dirs)
-        // Many programs cannot handle extended-length paths.
-        .map(|(dir, _)| match dir.to_str() {
-            Some(dir) => PathBuf::from(strip_windows_verbatim_prefix(dir)),
-            None => dir.clone(),
-        })
-        .filter(|dir| seen.insert(dir.clone()));
-    env::join_paths(dirs).ok()
+/// The directories to look for the server of one workspace in.
+struct ToolSearch<'a> {
+    trust: WorkspaceTrust,
+    global: &'a GlobalConfig,
+    /// Directories of the workspace that the user trusts, best first.
+    workspace: Vec<(PathBuf, ResolutionSource)>,
+    /// Directories in `PATH` that are not part of a workspace the user does not trust.
+    elsewhere: Vec<(PathBuf, ResolutionSource)>,
+    /// All directories that must not be used.
+    ignored: Vec<(PathBuf, ResolutionSource)>,
+}
+
+impl<'a> ToolSearch<'a> {
+    fn new(
+        language: Language,
+        workspace_root: &Path,
+        global: &'a GlobalConfig,
+        search: &SearchPath,
+    ) -> Self {
+        let trust = WorkspaceTrust::new(workspace_root, global);
+        let (trusted, untrusted): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            trust.dirs().iter().partition(|dir| trust.allows(dir));
+        let mut workspace = tool_dirs(language, trusted.into_iter());
+        workspace.retain(|(dir, _)| dir.is_dir());
+        let mut ignored = tool_dirs(language, untrusted.into_iter());
+        let (elsewhere, ignored_in_path): (Vec<_>, Vec<_>) = search
+            .dirs
+            .iter()
+            .cloned()
+            .partition(|(dir, _)| trust.allows(dir));
+        ignored.extend(ignored_in_path);
+        Self {
+            trust,
+            global,
+            workspace,
+            elsewhere,
+            ignored,
+        }
+    }
+
+    fn locate(&self, preset: &ServerPreset) -> Option<(PathBuf, ResolutionSource)> {
+        self.locate_in(&self.workspace, preset)
+            .or_else(|| self.locate_in(&self.elsewhere, preset))
+    }
+
+    /// Finds the first working binary of `preset` in `dirs`, using native `PATHEXT` resolution
+    /// on Windows (no `cmd /c`).
+    fn locate_in(
+        &self,
+        dirs: &[(PathBuf, ResolutionSource)],
+        preset: &ServerPreset,
+    ) -> Option<(PathBuf, ResolutionSource)> {
+        dirs.iter()
+            .filter_map(|(dir, source)| {
+                Some((find_executable_in_dir(dir, preset.binary_name)?, *source))
+            })
+            // Directories in `PATH` can contain links into the workspace.
+            .filter(|(exe, _)| self.trust.allows(exe))
+            // A broken rustup proxy must not shadow a working binary later in `PATH`.
+            .find(|(exe, _)| {
+                preset.id != "rust-analyzer"
+                    || is_runnable_rust_analyzer_with(exe, &self.global.pass_env)
+            })
+    }
+
+    /// Returns a server that would have been found if the user trusted the workspace.
+    fn find_ignored(&self, presets: &[&ServerPreset]) -> Option<PathBuf> {
+        self.ignored
+            .iter()
+            // Do not look at what links of the workspace lead to.
+            .filter(|(dir, _)| confine_path_to_workspace(dir, self.trust.boundary()).is_ok())
+            .find_map(|(dir, _)| {
+                presets
+                    .iter()
+                    .find_map(|preset| find_executable_in_dir(dir, preset.binary_name))
+            })
+    }
+
+    /// Joins all searched directories into the `PATH` for a server.
+    ///
+    /// Servers start tools of their own: a launcher script needs `node`, and Pyright asks the
+    /// first `python` for the installed packages.
+    fn path_env(&self) -> OsString {
+        let mut seen = HashSet::new();
+        let dirs = self
+            .workspace
+            .iter()
+            .chain(&self.elsewhere)
+            // Many programs cannot handle extended-length paths.
+            .map(|(dir, _)| match dir.to_str() {
+                Some(dir) => PathBuf::from(strip_windows_verbatim_prefix(dir)),
+                None => dir.clone(),
+            })
+            .filter(|dir| seen.insert(dir.clone()))
+            // A directory with a separator in its name cannot be part of the list.
+            .filter(|dir| env::join_paths([dir]).is_ok());
+        env::join_paths(dirs).unwrap_or_default()
+    }
+
+    /// Returns the environment for a server, without `PATH`.
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut vars = environment::for_child(&self.global.pass_env, |dir| self.trust.allows(dir));
+        vars.retain(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
+        vars
+    }
 }
 
 /// Resolves the best available language server executable for `language` within `workspace_root`.
 ///
-/// Servers installed in the workspace take priority over those in `search`.
+/// Servers installed in the workspace take priority over those in `search`, but only if the user
+/// trusts the workspace. Otherwise, they are ignored.
 pub fn resolve_server(
     language: Language,
     workspace_root: &Path,
@@ -600,21 +729,20 @@ pub fn resolve_server(
     search: &SearchPath,
 ) -> Result<ResolvedServer> {
     let lang_key = language.config_key();
-    let tool_dirs = workspace_tool_dirs(language, workspace_root);
+    let tools = ToolSearch::new(language, workspace_root, global, search);
     let found = |(preset_id, executable, args, source): (&str, PathBuf, Vec<String>, _)| {
         Ok(ResolvedServer {
             preset_id: preset_id.to_string(),
             executable,
             args,
             source,
-            path_env: join_search_path(&tool_dirs, search),
+            path_env: Some(tools.path_env()),
+            environment: tools.environment(),
+            withheld: tools.trust.withheld(),
         })
     };
     let found_preset = |preset: &ServerPreset, (executable, source)| {
         found((preset.id, executable, preset.owned_default_args(), source))
-    };
-    let locate = |preset: &ServerPreset| {
-        locate_binary(preset, &tool_dirs).or_else(|| locate_binary(preset, &search.dirs))
     };
 
     // 1. Honor validated repository config first (preset or user-allowlisted binary).
@@ -634,12 +762,13 @@ pub fn resolve_server(
         }
         Some(RepoServerSelection::Preset(preset_id)) => {
             if let Some(preset) = preset_by_id(preset_id) {
-                return match locate(preset) {
+                return match tools.locate(preset) {
                     Some(location) => found_preset(preset, location),
                     None => Err(FastLspError::ServerNotFound {
                         language: lang_key.to_string(),
                         tried: vec![preset.binary_name.to_string()],
                         install_hint: preset.install_hint.to_string(),
+                        ignored: tools.find_ignored(&[preset]),
                     }),
                 };
             }
@@ -654,15 +783,15 @@ pub fn resolve_server(
         .get(lang_key)
         .and_then(|id| presets.iter().find(|preset| preset.id == id));
     if let Some(preset) = preferred {
-        if let Some(location) = locate(preset) {
+        if let Some(location) = tools.locate(preset) {
             return found_preset(preset, location);
         }
     }
 
     // 3. Any server of the workspace before any other one.
-    for dirs in [&tool_dirs, &search.dirs] {
+    for dirs in [&tools.workspace, &tools.elsewhere] {
         for preset in &presets {
-            if let Some(location) = locate_binary(preset, dirs) {
+            if let Some(location) = tools.locate_in(dirs, preset) {
                 return found_preset(preset, location);
             }
         }
@@ -678,29 +807,44 @@ pub fn resolve_server(
             .copied()
             .or_else(|| suggested_preset(language))
             .map_or_else(String::new, |preset| preset.install_hint.to_string()),
+        ignored: tools.find_ignored(&presets),
     })
 }
 
-/// Finds the first working binary of `preset` in `dirs`, using native `PATHEXT` resolution
-/// on Windows (no `cmd /c`).
-fn locate_binary(
-    preset: &ServerPreset,
-    dirs: &[(PathBuf, ResolutionSource)],
-) -> Option<(PathBuf, ResolutionSource)> {
-    dirs.iter()
-        .filter_map(|(dir, source)| {
-            Some((find_executable_in_dir(dir, preset.binary_name)?, *source))
-        })
-        // A broken rustup proxy must not shadow a working binary later in `PATH`.
-        .find(|(exe, _)| preset.id != "rust-analyzer" || is_runnable_rust_analyzer(exe))
+/// Prepares to run a tool for `language` that is not a language server, such as `cargo`, for the
+/// project in `dir`. The same rules apply to it as to servers.
+pub fn tool_command(
+    name: &str,
+    language: Language,
+    dir: &Path,
+    global: &GlobalConfig,
+) -> Option<Command> {
+    let tools = ToolSearch::new(language, dir, global, &SearchPath::from_env(None));
+    let exe = tools
+        .workspace
+        .iter()
+        .chain(&tools.elsewhere)
+        .filter_map(|(dir, _)| find_executable_in_dir(dir, name))
+        .find(|exe| tools.trust.allows(exe))?;
+    let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .envs(tools.environment())
+        .env("PATH", tools.path_env());
+    Some(cmd)
 }
 
 /// Verifies that a discovered `rust-analyzer` executable is genuinely installed
 /// and runnable rather than an unpopulated `rustup` proxy shim (which may live
 /// in `~/.cargo/bin`, Homebrew's `opt/rustup/bin`, or a custom `CARGO_HOME`).
 pub fn is_runnable_rust_analyzer(exe: &Path) -> bool {
-    let Ok(output) = std::process::Command::new(exe)
+    is_runnable_rust_analyzer_with(exe, &[])
+}
+
+fn is_runnable_rust_analyzer_with(exe: &Path, pass_env: &[String]) -> bool {
+    let Ok(output) = Command::new(exe)
         .arg("--version")
+        .env_clear()
+        .envs(environment::for_child(pass_env, Path::is_absolute))
         .stdin(std::process::Stdio::null())
         .output()
     else {
@@ -806,20 +950,23 @@ pub struct ServerDetection {
     /// Command that installs the server if it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_hint: Option<String>,
+    /// A server in the workspace that does not run because the user does not trust it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_path: Option<PathBuf>,
 }
 
 /// Looks for all built-in presets the way the daemon does for files in `dir`: in the
-/// workspace around it, and then on the `PATH` of this process.
-pub fn detect_installed_servers(dir: Option<&Path>) -> Vec<ServerDetection> {
+/// workspace around it if the user trusts it, and then on the `PATH` of this process.
+pub fn detect_installed_servers(dir: Option<&Path>, global: &GlobalConfig) -> Vec<ServerDetection> {
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let search = SearchPath::from_env(None);
     BUILTIN_PRESETS
         .iter()
         .map(|preset| {
             let primary_lang = preset.languages[0];
-            let tool_dirs = workspace_tool_dirs(primary_lang, &language_root(dir, primary_lang));
-            let found =
-                locate_binary(preset, &tool_dirs).or_else(|| locate_binary(preset, &search.dirs));
+            let root = language_root(dir, primary_lang);
+            let tools = ToolSearch::new(primary_lang, &root, global, &search);
+            let found = tools.locate(preset);
             ServerDetection {
                 preset_id: preset.id.to_string(),
                 binary_name: preset.binary_name.to_string(),
@@ -830,6 +977,7 @@ pub fn detect_installed_servers(dir: Option<&Path>) -> Vec<ServerDetection> {
                     .collect(),
                 installed: found.is_some(),
                 install_hint: found.is_none().then(|| preset.install_hint.to_string()),
+                ignored_path: tools.find_ignored(&[preset]),
                 source: found.as_ref().map(|(_, source)| *source),
                 resolved_path: found.map(|(exe, _)| exe),
             }
@@ -904,7 +1052,7 @@ preset = "evil-custom-lsp"
 
         let global = GlobalConfig {
             allowlisted_binaries: vec![custom_bin.clone()],
-            preferred_presets: HashMap::new(),
+            ..GlobalConfig::default()
         };
 
         let escaped = custom_bin.display().to_string().replace('\\', "\\\\");
@@ -1025,6 +1173,8 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             args: vec!["--stdio".to_string()],
             source: ResolutionSource::WorkspaceNodeModules,
             path_env: None,
+            environment: Vec::new(),
+            withheld: None,
         };
 
         // Without the script the launcher is left alone and reports the problem itself.
@@ -1063,8 +1213,16 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         path
     }
 
+    fn trusting(dir: &Path) -> GlobalConfig {
+        GlobalConfig {
+            trusted_workspaces: vec![dir.to_path_buf()],
+            ..GlobalConfig::default()
+        }
+    }
+
+    /// Looks for a server in `root` and `search` for a user who trusts `root`.
     fn resolve_in(language: Language, root: &Path, search: &SearchPath) -> Result<ResolvedServer> {
-        resolve_server(language, root, &GlobalConfig::default(), None, search)
+        resolve_server(language, root, &trusting(root), None, search)
     }
 
     fn joined(dirs: &[&Path]) -> String {
@@ -1119,7 +1277,12 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         fs::create_dir_all(&package).unwrap();
         install(&tmp.path().join(".venv").join("bin"), "pyright-langserver");
         fs::create_dir_all(repo.join(".git")).unwrap();
-        let find = || resolve_in(Language::Python, &package, &SearchPath::default());
+        // Not even if the user trusts what is around the repository.
+        let global = trusting(tmp.path());
+        let find = || {
+            let search = SearchPath::default();
+            resolve_server(Language::Python, &package, &global, None, &search)
+        };
         let err = find().unwrap_err();
         assert!(matches!(err, FastLspError::ServerNotFound { .. }));
         assert!(err.to_string().contains("; install one with: "), "{err}");
@@ -1133,10 +1296,77 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         fs::write(package.join("pyproject.toml"), "").unwrap();
         let source = package.join("src");
         fs::create_dir_all(&source).unwrap();
-        let detected = detect_installed_servers(Some(&source));
+        let detected = detect_installed_servers(Some(&source), &global);
         let pyright = detected.iter().find(|s| s.preset_id == "pyright").unwrap();
         assert_eq!(pyright.resolved_path.as_ref(), Some(&own));
         assert_eq!(pyright.source, Some(ResolutionSource::WorkspaceVenv));
+        assert_eq!(pyright.ignored_path, None);
+        let detected = detect_installed_servers(Some(&source), &GlobalConfig::default());
+        let pyright = detected.iter().find(|s| s.preset_id == "pyright").unwrap();
+        assert_ne!(pyright.resolved_path.as_ref(), Some(&own));
+        assert_eq!(pyright.ignored_path.as_ref(), Some(&own));
+    }
+
+    #[test]
+    fn servers_of_a_workspace_are_ignored_until_the_user_trusts_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [repo, client] = ["repo", "client"].map(|name| tmp.path().join(name));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let package = repo.join("package");
+        let scripts = repo.join("scripts");
+        let cases = [
+            (
+                Language::Python,
+                package.join(".venv").join("bin"),
+                "pyright-langserver",
+            ),
+            (
+                Language::JavaScript,
+                repo.join("node_modules").join(".bin"),
+                "vtsls",
+            ),
+            (Language::Go, scripts.clone(), "gopls"),
+        ];
+        // Activated environments and tools such as direnv add directories of the workspace.
+        let search = SearchPath::new(Some(&joined(&[&scripts, &client])), None);
+        for (language, dir, binary) in cases {
+            fs::create_dir_all(&package).unwrap();
+            let own = install(&dir, binary);
+            let resolve =
+                |global: &GlobalConfig| resolve_server(language, &package, global, None, &search);
+            let err = resolve(&GlobalConfig::default()).unwrap_err();
+            assert!(
+                matches!(&err, FastLspError::ServerNotFound { ignored: Some(path), .. } if *path == own),
+                "{err}"
+            );
+            let elsewhere = install(&client, binary);
+            let resolved = resolve(&GlobalConfig::default()).unwrap();
+            assert_eq!(resolved.executable, elsewhere);
+            assert_eq!(resolved.path_env.unwrap(), client);
+            assert!(resolved.withheld.is_some());
+
+            let resolved = resolve(&trusting(&repo)).unwrap();
+            assert_eq!(resolved.executable, own);
+            assert_eq!(resolved.withheld, None);
+        }
+    }
+
+    #[test]
+    fn servers_get_no_path_and_no_secrets_with_their_other_variables() {
+        let tmp = tempfile::tempdir().unwrap();
+        install(&tmp.path().join("bin"), "gopls");
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let search = SearchPath::new(tmp.path().join("bin").to_str(), None);
+        let resolved = resolve_in(Language::Go, &root, &search).unwrap();
+        let has = |expected: &str| {
+            let mut names = resolved.environment.iter().map(|(name, _)| name);
+            names.any(|name| name.eq_ignore_ascii_case(expected))
+        };
+        assert!(!has("PATH"));
+        assert!(has(if cfg!(windows) { "SystemRoot" } else { "HOME" }));
+        // Cargo sets this one for tests.
+        assert!(env::var_os("CARGO_PKG_NAME").is_none() || has("CARGO_PKG_NAME"));
     }
 
     #[test]
@@ -1178,7 +1408,8 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         );
 
         // Only an explicit preference of the user counts more.
-        let global = parse_global_config("[presets]\npython = \"basedpyright\"\n").unwrap();
+        let mut global = parse_global_config("[presets]\npython = \"basedpyright\"\n").unwrap();
+        global.trusted_workspaces.push(root.clone());
         let resolved = resolve_server(Language::Python, &root, &global, None, &search).unwrap();
         assert_eq!(resolved.executable, in_client);
     }
@@ -1243,6 +1474,37 @@ typescript = "vtsls"
             cfg.preferred_presets.get("python").map(String::as_str),
             Some("basedpyright")
         );
+    }
+
+    #[test]
+    fn mistakes_in_security_settings_are_reported() {
+        let root = env::temp_dir();
+        let settings = |line: &str| parse_global_config(&format!("[security]\n{line}\n"));
+        let cfg = settings(&format!(
+            "trusted_workspaces = ['{}']\npass_env = [\"A\", \"B\"]",
+            root.display()
+        ))
+        .unwrap();
+        assert_eq!(cfg.trusted_workspaces, [root]);
+        assert_eq!(cfg.pass_env, ["A", "B"]);
+        for (line, message) in [
+            (
+                "trusted_workspaces = [\"code\"]",
+                "'code' must be an absolute path",
+            ),
+            (
+                "trusted_workspaces = [\"~/code\"]",
+                "must be an absolute path",
+            ),
+            (
+                "trusted_workspaces = \"/code\"",
+                "must be a list of strings",
+            ),
+            ("pass_env = [1]", "pass_env must be a list of strings"),
+        ] {
+            let err = settings(line).unwrap_err().to_string();
+            assert!(err.contains(message), "{line}: {err}");
+        }
     }
 
     #[test]

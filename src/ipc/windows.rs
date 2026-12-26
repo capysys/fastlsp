@@ -1,6 +1,7 @@
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_ME
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread,
     ReleaseMutex, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW, THREAD_SUSPEND_RESUME,
 };
 
@@ -165,9 +166,12 @@ fn read_token_user_sid(token: HANDLE) -> Result<String> {
 
 /// Creates a Named Pipe server instance secured by a user-only DACL.
 pub fn create_pipe_server(first_instance: bool) -> Result<NamedPipeServer> {
+    create_pipe_server_at(&pipe_name(), first_instance)
+}
+
+fn create_pipe_server_at(name: &str, first_instance: bool) -> Result<NamedPipeServer> {
     let sd = UserOnlySecurityDescriptor::current_user_only()?;
     let mut sa = sd.security_attributes();
-    let name = pipe_name();
 
     let mut opts = ServerOptions::new();
     opts.first_pipe_instance(first_instance)
@@ -176,10 +180,7 @@ pub fn create_pipe_server(first_instance: bool) -> Result<NamedPipeServer> {
     // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` with a live `SECURITY_DESCRIPTOR`
     // for the duration of the synchronous `CreateNamedPipeW` call.
     let server = unsafe {
-        opts.create_with_security_attributes_raw(
-            &name,
-            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
-        )
+        opts.create_with_security_attributes_raw(name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
     };
 
     match server {
@@ -499,6 +500,25 @@ fn resume_thread(thread_id: u32) -> io::Result<()> {
     outcome
 }
 
+/// Encodes variables the way `CreateProcessW` expects them: sorted and as `NAME=value` strings,
+/// each of which ends with a NUL, as does the whole.
+fn environment_block(mut vars: Vec<(OsString, OsString)>) -> Vec<u16> {
+    vars.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in &vars {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    // An empty environment also takes two NULs.
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 /// Spawns the background daemon completely detached with `bInheritHandles = FALSE`.
 ///
 /// Avoiding handle inheritance guarantees that parent callers capturing `stdout`/`stderr`
@@ -510,6 +530,8 @@ pub fn spawn_detached_daemon(exe: &std::path::Path) -> Result<()> {
     let cmdline = format!("\"{exe_str}\" daemon --foreground");
     let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
 
+    let environment = environment_block(crate::environment::for_daemon());
+
     // SAFETY: Zero-initialized Win32 `STARTUPINFOW` with `cb` populated.
     let mut si: STARTUPINFOW = unsafe { zeroed() };
     si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -517,6 +539,8 @@ pub fn spawn_detached_daemon(exe: &std::path::Path) -> Result<()> {
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
 
     // SAFETY: `app_wide` and `cmd_wide` are NUL-terminated UTF-16 buffers; `bInheritHandles` is `FALSE`.
+    // `environment` consists of NUL-terminated UTF-16 strings and ends with an empty one, as
+    // `CREATE_UNICODE_ENVIRONMENT` requires.
     let ok = unsafe {
         CreateProcessW(
             app_wide.as_ptr(),
@@ -524,8 +548,8 @@ pub fn spawn_detached_daemon(exe: &std::path::Path) -> Result<()> {
             ptr::null(),
             ptr::null(),
             FALSE,
-            DETACHED_PROCESS | CREATE_NO_WINDOW,
-            ptr::null(),
+            DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
             ptr::null(),
             &si,
             &mut pi,
@@ -636,6 +660,65 @@ fn terminate_single_pid(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_blocks_are_sorted_and_terminated() {
+        let block = |vars: &[(&str, &str)]| {
+            let vars = vars.iter().map(|(name, value)| (name.into(), value.into()));
+            String::from_utf16(&environment_block(vars.collect())).unwrap()
+        };
+        assert_eq!(
+            block(&[("b", "é"), ("Path", ""), ("A", "x=y")]),
+            "A=x=y\0b=é\0Path=\0\0"
+        );
+        assert_eq!(block(&[]), "\0\0");
+    }
+
+    /// Reads the access list back from Windows, as another program would find it.
+    #[tokio::test]
+    async fn only_the_current_user_may_open_the_pipe() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+        };
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let name = format!(r"\\.\pipe\fastlsp-test-{}", std::process::id());
+        let pipe = create_pipe_server_at(&name, true).unwrap();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let mut text: *mut u16 = ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: the pipe is open, and all out pointers are valid. Windows allocates `sd` and
+        // `text`, which has `len` characters, and both are freed once.
+        let access = unsafe {
+            let failed = GetSecurityInfo(
+                pipe.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            );
+            assert_eq!(failed, 0);
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            );
+            assert_ne!(converted, 0, "{}", io::Error::last_os_error());
+            let access = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize));
+            LocalFree(text.cast());
+            LocalFree(sd);
+            access
+        };
+        // `FA` is what `GA` means for a pipe.
+        let expected = format!("D:P(A;;FA;;;{})", current_user_sid_string().unwrap());
+        assert_eq!(access.trim_end_matches('\0'), expected);
+    }
 
     #[test]
     fn user_only_dacl_and_job_object_initialize() {
