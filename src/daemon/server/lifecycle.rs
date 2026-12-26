@@ -20,7 +20,8 @@ use crate::ipc::processes::ProcessTable;
 const CONNECTION_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 impl DaemonState {
-    async fn run_watchdog_tick(&self) {
+    /// Enforces the limits for idle time, number and memory of the language servers.
+    pub async fn run_watchdog_tick(&self) {
         let now = Instant::now();
         let mut evicted: Vec<(WorkspaceKey, Arc<WorkspaceSession>, String)> = Vec::new();
 

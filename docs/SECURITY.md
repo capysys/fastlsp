@@ -4,52 +4,147 @@ fastlsp runs a background process that starts language servers on behalf of agen
 
 ## Scope
 
-fastlsp decides which executable is started and who can talk to the daemon. It does not sandbox the language server. Some servers run project code while they analyze it: `rust-analyzer`, for example, runs build scripts and procedural macros. Open an untrusted repository with the same care you would take in an editor.
+Every claim on this page names the tests that prove it, and `tests/repository_policy.rs` fails if one of them is missing. Run a test yourself with `cargo test <name>`. A test marked with a system only runs there. CI runs all of them on Linux, macOS and Windows.
+
+fastlsp decides which programs start, what they are given, which files it reads and who can talk to it. It does not sandbox a language server: once one runs, it can do whatever your account can. [Not covered](#not-covered) lists what follows from that.
+
+## Programs of the workspace
+
+A workspace is the directory of the project and everything around it up to the root of the git repository. Programs in it, such as `node_modules/.bin/vtsls` or `.venv/bin/basedpyright`, only run after you have listed it in [`trusted_workspaces`](CONFIGURATION.md#trusted-workspaces) of your own configuration.
+
+| Claim | Proof |
+| --- | --- |
+| Language servers inside a workspace are ignored until you trust it, and an error names the one that was not run. | `servers_of_the_workspace_are_not_run`, `servers_of_a_workspace_are_ignored_until_the_user_trusts_it` |
+| Nothing above the root of the git repository is ever considered part of the project, not even for a trusted one. Outside of git, that goes for everything above the project. | `servers_above_the_git_root_are_not_run`, `packages_find_tools_of_their_repository_but_not_beyond` |
+| Entries of `PATH` that lead into an untrusted workspace are skipped, and so are relative ones. | `path_entries_in_the_workspace_are_not_searched` |
+| The `cargo` that `check` calls to list the packages of a workspace is never one from an untrusted workspace. | `cargo_of_the_workspace_is_not_run` |
+| A link in an untrusted workspace does not lead to a program elsewhere, and trust for a directory does not extend beyond it, neither with `..` nor through a link. | `links_of_the_workspace_do_not_lead_to_trusted_programs`, `trust_covers_whole_directories_of_the_workspace`, `trust_in_a_package_does_not_extend_to_its_repository` |
+| If you only trust a package of a repository, servers do not use the TypeScript version or the Python environment of the rest. | `trust_in_a_package_does_not_cover_the_compiler_of_its_repository`, `trust_in_a_package_does_not_cover_the_python_of_its_repository` |
+| `typescript-language-server` is told which TypeScript version to load, and not started if there is none but that of an untrusted workspace. | `typescript_language_server_never_searches_for_a_compiler_itself` |
+| The Python interpreter that servers get instead is not a link into an untrusted workspace. Without any on your `PATH`, they get a path that nobody can create. | `interpreters_linked_from_the_workspace_are_not_used`, `nobody_can_provide_a_missing_interpreter` |
+| A result that differs because the project's own TypeScript or Python environment was left out is `partial` and says so. | `results_without_the_tools_of_the_project_are_not_complete` |
+| Trusted workspaces use their own tools. | `trusted_workspaces_use_their_own_tools` |
+
+`vtsls` and `typescript-language-server` normally load the TypeScript version of the project, and BasedPyright starts the interpreter of its virtual environment. In an untrusted workspace, fastlsp tells them to use their own TypeScript version and the `python` in your `PATH`.
 
 ## Repository configuration
 
-A `fastlsp.toml` inside a repository can never introduce a command.
+A `fastlsp.toml` inside a repository can select a server, but never introduce a command. Only your own configuration can allow one.
 
-- `cmd`, `exec`, `shell` and `args` are always rejected.
-- `preset` accepts only the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`.
-- `command` and `binary` accept only an absolute path that you have listed in `allowlisted_binaries` in your own global configuration.
+| Claim | Proof |
+| --- | --- |
+| `cmd`, `exec`, `shell` and `args` are rejected. | `rejects_shell_or_args_in_repo_config` |
+| `preset` only accepts the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`. | `rejects_unknown_preset_in_repo_config` |
+| `command` and `binary` only accept an absolute path that you have listed in `allowlisted_binaries` in your own configuration. | `rejects_arbitrary_command_in_repo_config`, `permits_binary_explicitly_allowlisted_in_global_config` |
+| The path that you listed is the one that starts, even if the repository names a link to it. | `repositories_cannot_move_an_allowlisted_binary` |
+| A workspace cannot stand in for your own configuration, not even if you have no home directory. | `workspaces_cannot_provide_the_configuration_of_the_user` |
+| On Windows, a launcher written by npm is not executed: fastlsp reads the script path from it and starts Node.js without a shell. | `windows_npm_launcher_runs_without_a_shell` (Windows) |
 
-Servers are started directly and not through a shell. On Windows, only `.exe`, `.com`, `.cmd` and `.bat` files are considered. A `.cmd` launcher written by npm, pnpm or yarn is not executed: fastlsp reads the script path from it and starts Node.js directly. Any other batch file is run with the argument escaping of the Rust standard library. Python and TypeScript servers installed inside the project (`.venv`, `venv`, `.conda`, `node_modules/.bin`), or in a parent directory up to the root of the git repository, take priority over `PATH`, so a repository that ships those directories also chooses that binary.
+## Environment
 
-After the project, fastlsp searches the `PATH` of the requesting client and then that of the daemon. Relative entries are ignored. Only processes of the same user can send requests, and a language server is started with that combined `PATH`.
+The daemon and all language servers get a short list of variables that programs need, such as `PATH`, `HOME`, `CARGO_HOME` and `GOPATH`, instead of everything in your shell. Name further ones in [`pass_env`](CONFIGURATION.md#environment-variables).
+
+| Claim | Proof |
+| --- | --- |
+| Tokens, keys, passwords and SSH variables reach neither the daemon nor a language server. | `daemon_does_not_inherit_secrets`, `servers_do_not_inherit_secrets` |
+| A variable that fastlsp does not know is left out. So is a known one whose name contains `TOKEN`, `SECRET`, `PASSW`, `PASSPHRASE`, `CREDENTIAL`, `KEY`, `AUTH` or `SSH`, or whose value is a URL with a user name. | `only_known_variables_without_secrets_are_passed_on` |
+| For language servers, a variable whose value is a path or a list of paths loses the absolute ones in an untrusted workspace, unless it names a directory of your user or the system, such as `HOME` and `TEMP`. | `code_is_only_loaded_from_trusted_directories`, `single_directories_and_programs_have_to_be_trusted_too` |
+| `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPATH`, `NODE_PATH` and the library paths of Linux and macOS lose relative paths as well. | `code_is_only_loaded_from_trusted_directories` |
+| The same goes for asking `rust-analyzer` for its version, which happens before it is used. | `libraries_of_the_workspace_are_not_loaded` |
+| Your own `pass_env` is the only exception. | `variables_named_by_the_user_are_passed_on` |
+| On Windows, language servers are told not to look for programs in the current directory, which is the project (`NoDefaultCurrentDirectoryInExePath`). | `programs_are_not_searched_in_the_current_directory` (Windows) |
+
+## Files
+
+Each request names the workspace it belongs to, and fastlsp reads source files and project configuration only inside of it.
+
+| Claim | Proof |
+| --- | --- |
+| The daemon rejects requests without an absolute workspace directory. | `requests_have_to_name_their_workspace` |
+| A path that leaves the workspace is rejected by `check`, `impact`, `context`, `outline` and `hook`, whether with `..`, as an absolute path, or through a symbolic link or junction. | `links_out_of_the_workspace_are_rejected` |
+| On Windows, fastlsp rejects network and device paths before it opens them. Opening one would already sign you in to a foreign server. This includes links that lead there, and paths that programs understand differently, such as `\\?\C:\link\..\a.ts`. | `network_and_device_paths_are_never_opened` (Windows), `network_and_device_paths_are_recognized_without_opening_them` (Windows) |
+| The same goes for what a repository can name itself: a `.git` file or link, and the `binary` in `fastlsp.toml`. | `network_and_device_paths_are_never_opened` (Windows), `links_off_the_disk_are_no_git_directories` (Windows), `binaries_named_by_a_repository_are_not_opened` (Windows) |
+| An open file is not read again after a link has replaced it or a directory above it. | `documents_replaced_by_links_are_not_read_again` |
+| A workspace on a network share only reaches that share. | `workspaces_on_a_share_only_reach_that_share` (Windows) |
+| Paths are compared exactly, so a similar name is not mistaken for the workspace. | `names_that_only_look_the_same_are_told_apart` |
+| Results never quote source lines from outside the workspace, even if a language server names such a location. | `code_outside_of_the_workspace_is_not_quoted`, `files_outside_of_the_workspace_are_not_quoted` |
+| `fastlsp.toml`, `tsconfig.json` and the like are not read through a link that leaves the workspace. | `configuration_linked_from_elsewhere_is_not_quoted`, `text_is_only_read_within_the_root` |
+| Checks of a directory do not follow links out of the workspace. | `links_out_of_the_workspace_are_not_followed` |
+| Files above 16 MiB are not read, whether source or configuration. | `oversized_files_are_not_read`, `oversized_configuration_is_not_read`, `files_are_read_up_to_the_limit` |
+| Only regular files are read, no pipes or devices. | `only_regular_files_are_read` |
 
 ## Local IPC
 
-The CLI and MCP server talk to the daemon over a channel limited to the current user.
+The CLI and the MCP server talk to the daemon over a channel limited to your user.
 
-- **Windows:** a named pipe, `\\.\pipe\fastlsp-<user-hash>`, with an access list that contains only your user SID (`D:P(A;;GA;;;<USER_SID>)`).
-- **Linux and macOS:** a Unix domain socket with mode `0600` in a `0700` directory (`$XDG_RUNTIME_DIR/fastlsp` or `~/.cache/fastlsp`). One file lock serializes startup, and another ensures that a second daemon never replaces the socket of a running one.
-
-Each connection starts with a version handshake, and a daemon left over from an older version is restarted. An older client never stops a newer daemon: it is served if both use the same protocol version and rejected otherwise. If a sandbox denies access to the channel, fastlsp runs the request inside its own process.
+| Claim | Proof |
+| --- | --- |
+| On Windows, it is a named pipe whose access list only contains your user. | `only_the_current_user_may_open_the_pipe` (Windows) |
+| On Linux and macOS, it is a Unix socket with mode `0600` in a directory with mode `0700`. | `live_socket_is_never_replaced_and_stale_socket_is` (Linux, macOS), `other_users_have_no_access_to_the_socket_directory` (Linux, macOS) |
+| A second daemon never takes over the socket of a running one. | `live_socket_is_never_replaced_and_stale_socket_is` (Linux, macOS) |
+| A daemon left over from an older version is replaced, and an older client never replaces a newer daemon. | `handshake_detects_protocol_and_binary_version_skew`, `older_client_never_replaces_newer_daemon` |
 
 ## Network
 
-fastlsp sends no telemetry. It connects only to GitHub, over HTTPS, using the system `curl`:
+fastlsp sends no telemetry. Only `update`, `doctor` and `ui` connect to a server, always GitHub, and use the `curl` of the system for it.
 
-- `fastlsp update` and `fastlsp update --check` query the latest release. `update` also downloads it, and replaces the binary only if the archive matches its SHA-256 digest in the release's `SHA256SUMS.txt`. The checksum file comes from the same release, so it detects a corrupted or altered download, not a compromised GitHub repository.
-- `fastlsp doctor` and `fastlsp ui` query the latest release at most once every 24 hours. Set `FASTLSP_NO_UPDATE_CHECK=1` to disable this.
+| Claim | Proof |
+| --- | --- |
+| No library for HTTP, TLS or the like is a dependency. CI also enforces this with `cargo deny`. | `no_network_library_is_a_dependency` |
+| No code besides the updater runs `curl`, and none besides the dashboard uses sockets. | `only_update_and_dashboard_use_the_network` |
+| Requests go to `capysys/fastlsp` on GitHub, only over HTTPS, and carry the version of fastlsp but nothing about you or your code. | `requests_go_to_the_repository_and_carry_only_the_version` |
+| `doctor` and `ui` ask for the latest release at most once every 24 hours, and never with `FASTLSP_NO_UPDATE_CHECK=1`. | `passive_check_refreshes_once_per_day`, `opting_out_skips_network_cache_and_notice` |
+| The dashboard only listens on `127.0.0.1`. | `ui_server_binds_strictly_to_loopback_and_serves_routes` |
+| It rejects foreign `Host` headers and cross-site requests to reset the statistics. | `validates_loopback_hosts_origins_and_fetch_site` |
+| Its page loads nothing from other hosts. | `dashboard_html_is_self_contained_and_carries_the_brand_mark` |
 
-These requests carry the fastlsp version as the user agent and nothing about you or your code. `check`, `outline`, `context`, `impact`, `hook` and `mcp` never connect to the network.
+`fastlsp ui` runs until you stop it and has no authentication. While it runs, other programs on the machine can read the recorded statistics, including workspace paths, and reset them.
 
-The language servers it starts are separate programs with their own behavior.
+## Releases
 
-`fastlsp ui` is the only command that opens a TCP port. It binds to `127.0.0.1`, validates the `Host` header against loopback addresses, rejects cross-site `POST /api/reset` requests, runs until you stop it, and has no authentication. While it runs, other programs on the machine can read the recorded stats, including workspace paths, and reset them. The page loads nothing from other hosts.
+| Claim | Proof |
+| --- | --- |
+| `fastlsp update` only installs an archive that matches its SHA-256 digest in the `SHA256SUMS.txt` of the release. | `verifies_archives_against_checksum_file` |
+| The release workflow attests where each archive and `SHA256SUMS.txt` were built, and verifies that before it publishes them. The job that runs code of dependencies cannot publish. | `releases_are_attested_and_verified_before_they_are_published` |
+| Workflows only use actions pinned to a commit. | `actions_are_pinned_to_commits` |
+| CI checks all dependencies for known vulnerabilities in a job of its own, and accepts only exceptions with a documented reason. | `dependencies_are_audited_in_a_job_of_their_own` |
+
+`SHA256SUMS.txt` comes from the same release as the archives. It detects a damaged or altered download, but not a release that somebody else published. The attestation does: it is signed for the workflow, repository and tag that built the file. `fastlsp update` does not check it. You can, with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify fastlsp-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz \
+  --repo capysys/fastlsp \
+  --signer-workflow capysys/fastlsp/.github/workflows/release.yml \
+  --source-ref refs/tags/vX.Y.Z
+```
+
+For 0.7.2, this works for the archives. `SHA256SUMS.txt` is only attested in later releases.
 
 ## Data on disk
 
-The [stats ledger](CONFIGURATION.md#files) records the tool, client name, workspace path, language, duration and byte counts of each call. It does not record source code, symbol names or tool output. Logs are written to rotating local files.
+The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace path, language, duration and byte counts of each call. Logs are written to rotating local files. They contain error messages and whatever a language server writes to its standard error, which may include paths, names and code. Neither leaves your machine.
+
+| Claim | Proof |
+| --- | --- |
+| The ledger contains no source code, symbol names or results. | `statistics_contain_no_code` |
 
 ## Resource limits
 
-- IPC and LSP messages are capped at 64 MiB.
-- At most 128 documents per language server, 64 files with diagnostics outside the workspace, and 8192 pending file changes are kept.
-- A daemon connection handles at most 32 requests at a time.
-- The MCP server runs at most 16 tool calls at a time.
-- At most six language servers stay warm (`FASTLSP_MAX_SERVERS`, up to 64), and idle ones are shut down after 15 minutes. Servers with requests in progress are kept until these end.
-- A language server that passes 2 GiB of memory, including its child processes, is stopped.
-- On Windows, each language server and its child processes belong to a job object of their own (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end together, and at the latest when the daemon does. On Linux, the kernel sends them `SIGTERM` when the daemon dies (`PR_SET_PDEATHSIG`).
+| Claim | Proof |
+| --- | --- |
+| IPC and LSP messages are capped at 64 MiB. | `framing_round_trip_and_max_frame_rejection`, `content_length_frame_round_trip_and_size_cap` |
+| At most 128 documents per language server stay open, 64 files with diagnostics outside the workspace and 8192 pending file changes are kept. | `least_recently_used_documents_make_room_for_new_ones`, `external_files_are_capped_without_losing_workspace_files`, `pending_changes_are_bounded_and_report_overflow` |
+| At most six language servers stay warm (`FASTLSP_MAX_SERVERS`, up to 64), and idle ones are shut down. Those with requests in progress are kept until these end. | `max_servers_env_parsing_defaults_and_clamps`, `number_of_warm_servers_is_configurable`, `workspace_lru_evicts_idle_entries_after_ttl`, `servers_with_active_requests_are_not_evicted` |
+| A language server that passes the memory limit, including its child processes, is stopped. | `servers_that_need_too_much_memory_are_stopped` |
+| A language server and its child processes end together. | `servers_end_with_their_helpers_but_without_each_other` |
+| On Windows and Linux, they end even if the daemon is killed. | `windows_servers_do_not_outlive_a_killed_daemon` (Windows), `linux_servers_do_not_outlive_a_killed_daemon` (Linux) |
+
+## Not covered
+
+- **What a language server does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. fastlsp only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
+- **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, fastlsp does not start it, but a language server could.
+- **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
+- **Other programs of your user.** They can talk to the daemon, change its configuration, and exchange a file between a check and its use.
+- **Hard links.** They cannot be told from ordinary files.
+- **Network drives with a letter.** You connected them, so they count as local disks.
+- **Linked git worktrees.** The `HEAD` file of the worktree is read where git keeps it, which is outside of the workspace, to notice a change of branch.

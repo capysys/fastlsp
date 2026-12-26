@@ -42,6 +42,39 @@ unused-allowed-license = "allow"
 # Several versions of windows-sys come from dependencies and cannot be unified here.
 multiple-versions = "warn"
 wildcards = "deny"
+# The tools never connect to the network. Only `update`, `doctor` and `ui` do, with the `curl` of
+# the system, so nothing that speaks HTTP, TLS or the like belongs into the binary.
+deny = [
+    "async-std",
+    "attohttpc",
+    "awc",
+    "aws-lc-rs",
+    "curl",
+    "curl-sys",
+    "h2",
+    "h3",
+    "hickory-resolver",
+    "http",
+    "hyper",
+    "hyper-util",
+    "isahc",
+    "minreq",
+    "native-tls",
+    "openssl",
+    "openssl-sys",
+    "quinn",
+    "reqwest",
+    "ring",
+    "rustls",
+    "schannel",
+    "ssh2",
+    "surf",
+    "tokio-native-tls",
+    "tokio-rustls",
+    "tokio-tungstenite",
+    "tungstenite",
+    "ureq",
+]
 
 [sources]
 unknown-registry = "deny"

@@ -138,7 +138,7 @@ There is no telemetry. Calls are recorded locally in JSON, and the dashboard bin
 | Rust | `rust-analyzer` |
 | Go | `gopls` |
 
-fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your `PATH`.
+fastlsp uses the servers on your `PATH`. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
 
 ## Trade-offs
 
@@ -157,7 +157,7 @@ fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your 
 | [Agent skill](skills/fastlsp/SKILL.md) | Teach a coding agent when to call which tool |
 | [AGENTS.md](AGENTS.md) | Work on this repository, as an agent or a person |
 | [Contributing](CONTRIBUTING.md) | Send a pull request |
-| [Security policy](SECURITY.md) | Report a vulnerability, or read the [threat model](docs/SECURITY.md) |
+| [Security policy](SECURITY.md) | Report a vulnerability, or read the [threat model](docs/SECURITY.md) with a test for every claim |
 | [Changelog](CHANGELOG.md) | See what changed |
 
 ## License

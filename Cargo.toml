@@ -20,6 +20,7 @@ exclude = [
     "/scripts/",
     "/site/",
     "/skills/",
+    "/tests/repository_policy.rs",
     "/deny.toml",
     "/install.ps1",
     "/install.sh",
@@ -91,6 +92,10 @@ harness = false
 
 [[test]]
 name = "phase4_check_status"
+harness = false
+
+[[test]]
+name = "security"
 harness = false
 
 [lints.rust]

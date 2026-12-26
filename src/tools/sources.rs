@@ -3,15 +3,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::Deserialize;
 
+use crate::daemon::files::{read_source_text, MAX_FILE_BYTES};
+use crate::daemon::registry::{load_user_config, tool_command};
 use crate::daemon::root::{
-    canonicalize_best_effort, cargo_workspace_root, is_source_in_output, resolve_workspace,
-    Language,
+    canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_file_on_disk,
+    is_source_in_output, resolve_workspace, Language,
 };
-use crate::daemon::sync::read_source_text;
 use crate::error::FastLspError;
 
 /// Directory entries looked at. Larger directories are only checked in part.
@@ -26,10 +27,48 @@ const READING_THREADS: usize = 4;
 pub struct SourceFiles {
     /// Files that can be checked, sorted by path.
     pub files: Vec<PathBuf>,
-    /// Files that cannot be checked because they are not UTF-8 text.
-    pub skipped: usize,
+    pub skipped: SkippedFiles,
     /// Some entries were not looked at: there were too many, or a directory cannot be read.
     pub truncated: bool,
+}
+
+/// Number of source files that cannot be checked, by reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkippedFiles {
+    /// They are not UTF-8 text.
+    pub not_text: usize,
+    /// They are larger than [`MAX_FILE_BYTES`].
+    pub too_large: usize,
+    /// They are links to files outside of the workspace.
+    pub outside: usize,
+}
+
+impl SkippedFiles {
+    pub fn total(&self) -> usize {
+        self.not_text + self.too_large + self.outside
+    }
+
+    /// Returns what was skipped and why, or `None` if nothing was.
+    pub fn describe(&self) -> Option<String> {
+        let noun = |count| if count == 1 { "file" } else { "files" };
+        let mut parts = Vec::new();
+        if self.not_text > 0 {
+            let count = self.not_text;
+            parts.push(format!("{count} non-UTF-8/binary {}", noun(count)));
+        }
+        if self.too_large > 0 {
+            let (count, limit) = (self.too_large, MAX_FILE_BYTES / (1024 * 1024));
+            parts.push(format!("{count} {} larger than {limit} MiB", noun(count)));
+        }
+        if self.outside > 0 {
+            let count = self.outside;
+            parts.push(format!(
+                "{count} linked {} outside the workspace",
+                noun(count)
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("skipped {}", parts.join(", ")))
+    }
 }
 
 /// One request that covers some of the files.
@@ -42,8 +81,9 @@ pub struct CheckUnit {
     pub whole_project: bool,
 }
 
-/// Collects all source files below `dir`, leaving out dependencies and build output.
-pub fn collect_source_files(dir: &Path) -> SourceFiles {
+/// Collects all source files below `dir`, leaving out dependencies and build output. Links have to
+/// stay in `workspace_root`.
+pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
     let mut found = SourceFiles::default();
     let mut candidates = Vec::new();
     let mut entries_left = MAX_ENTRIES;
@@ -63,7 +103,12 @@ pub fn collect_source_files(dir: &Path) -> SourceFiles {
             let is_dir = match entry.file_type() {
                 Ok(kind) if kind.is_symlink() => {
                     // Linked directories may lead out of the workspace or back into it.
-                    if path.is_dir() {
+                    if is_linked_dir(kind, &path) {
+                        continue;
+                    }
+                    let target = confine_path_to_workspace(&path, workspace_root);
+                    if matches!(target, Err(FastLspError::SecurityPolicy(_))) {
+                        found.skipped.outside += usize::from(is_source_file(&path, in_output));
                         continue;
                     }
                     false
@@ -88,6 +133,27 @@ pub fn collect_source_files(dir: &Path) -> SourceFiles {
     candidates.sort();
     keep_text_files(candidates, &mut found);
     found
+}
+
+/// Returns true if the link at `path` leads to a directory.
+#[cfg_attr(
+    windows,
+    allow(
+        unused_variables,
+        reason = "the link itself tells, without following it"
+    )
+)]
+fn is_linked_dir(kind: fs::FileType, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        kind.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = kind;
+        path.is_dir()
+    }
 }
 
 enum DirKind {
@@ -128,6 +194,7 @@ fn is_source_file(path: &Path, in_output: bool) -> bool {
 enum Content {
     Text,
     NotText,
+    TooLarge,
     /// Deleted in the meantime.
     Gone,
 }
@@ -136,6 +203,7 @@ fn content_of(file: &Path) -> Content {
     // Read to the end, because a wrong byte near it counts as well.
     match read_source_text(file) {
         Err(FastLspError::NotText(_)) => Content::NotText,
+        Err(FastLspError::FileTooLarge { .. }) => Content::TooLarge,
         Err(FastLspError::FileNotFound(_)) => Content::Gone,
         // Checking a file that cannot be read fails, which then is part of the result.
         _ => Content::Text,
@@ -161,7 +229,8 @@ fn keep_text_files(candidates: Vec<PathBuf>, found: &mut SourceFiles) {
     for (file, content) in candidates.into_iter().zip(contents) {
         match content.unwrap_or_else(|| content_of(&file)) {
             Content::Text => found.files.push(file),
-            Content::NotText => found.skipped += 1,
+            Content::NotText => found.skipped.not_text += 1,
+            Content::TooLarge => found.skipped.too_large += 1,
             Content::Gone => {}
         }
     }
@@ -217,10 +286,14 @@ fn workspace_members(package: &Path) -> HashSet<PathBuf> {
     }
 
     // There is nothing to ask about a package that is not part of a workspace.
-    if cargo_workspace_root(package) == package && !package.join("Cargo.toml").is_file() {
+    if cargo_workspace_root(package) == package && !is_file_on_disk(&package.join("Cargo.toml")) {
         return HashSet::new();
     }
-    let mut cargo = Command::new("cargo");
+    // Whatever is wrong with the configuration is reported as soon as a server is started.
+    let global = load_user_config().unwrap_or_default();
+    let Some(mut cargo) = tool_command("cargo", Language::Rust, package, &global) else {
+        return HashSet::new();
+    };
     cargo
         .args([
             "metadata",
@@ -253,6 +326,7 @@ fn workspace_members(package: &Path) -> HashSet<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::root::tests::link_dir;
 
     fn write(root: &Path, name: &str, content: &[u8]) -> PathBuf {
         let path = root.join(name);
@@ -266,7 +340,7 @@ mod tests {
         const LATIN1: &[u8] = b"# caf\xe9\n";
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        assert_eq!(collect_source_files(root), SourceFiles::default());
+        assert_eq!(collect_source_files(root, root), SourceFiles::default());
 
         for ignored in [
             "photo.png",
@@ -277,7 +351,7 @@ mod tests {
         ] {
             write(root, ignored, b"x");
         }
-        assert_eq!(collect_source_files(root), SourceFiles::default());
+        assert_eq!(collect_source_files(root, root), SourceFiles::default());
 
         let expected = [
             write(root, "a/b/c/d/e/f/deep.py", b"x = 1\n"),
@@ -287,9 +361,48 @@ mod tests {
         ];
         write(root, "legacy.py", LATIN1);
         write(root, "binary.py", b"\0\x01");
-        let found = collect_source_files(root);
+        let found = collect_source_files(root, root);
         assert_eq!(found.files, expected);
-        assert_eq!((found.skipped, found.truncated), (2, false));
+        assert_eq!((found.skipped.not_text, found.truncated), (2, false));
+
+        let big = fs::File::create(root.join("src/big.ts")).unwrap();
+        big.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let found = collect_source_files(root, root);
+        assert_eq!(found.files, expected);
+        let skipped = SkippedFiles {
+            not_text: 2,
+            too_large: 1,
+            outside: 0,
+        };
+        assert_eq!(found.skipped, skipped);
+        assert_eq!(skipped.total(), 3);
+        assert_eq!(
+            skipped.describe().unwrap(),
+            "skipped 2 non-UTF-8/binary files, 1 file larger than 16 MiB"
+        );
+        assert_eq!(SkippedFiles::default().describe(), None);
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_are_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let own = write(&root, "own.py", b"");
+        let secret = write(tmp.path(), "outside/secret.py", b"");
+        // A linked directory is left out wherever it leads.
+        assert!(link_dir(secret.parent().unwrap(), &root.join("dir.py")));
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, root.join("link.py"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, root.join("link.py"));
+
+        let found = collect_source_files(&root, &root);
+        assert_eq!(found.files, [own]);
+        let outside = usize::from(linked.is_ok());
+        assert_eq!(found.skipped.outside, outside);
+        let text = found.skipped.describe();
+        assert_eq!(text.is_some(), linked.is_ok());
+        assert!(text.is_none_or(|text| text == "skipped 1 linked file outside the workspace"));
     }
 
     #[test]
@@ -305,8 +418,8 @@ mod tests {
             };
             write(tmp.path(), &format!("m{i:03}.py"), content);
         }
-        let found = collect_source_files(tmp.path());
-        assert_eq!((found.files.len(), found.skipped), (40, 10));
+        let found = collect_source_files(tmp.path(), tmp.path());
+        assert_eq!((found.files.len(), found.skipped.not_text), (40, 10));
     }
 
     #[test]
@@ -331,7 +444,7 @@ mod tests {
         write(&root, "tools/one.py", b"");
         write(&root, "tools/two.py", b"");
 
-        let units = plan_check(&collect_source_files(&root).files);
+        let units = plan_check(&collect_source_files(&root, &root).files);
         let units: Vec<_> = units
             .iter()
             .map(|unit| {

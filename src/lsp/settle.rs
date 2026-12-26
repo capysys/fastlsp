@@ -275,6 +275,8 @@ impl LspClient {
                 verdict = Verdict::partial(format!(
                     "the project configuration is not applied as written: {problem}"
                 ));
+            } else if let Some(problem) = self.withheld_tools_problem().await? {
+                verdict = Verdict::partial(problem);
             }
         }
         Ok(Settled {

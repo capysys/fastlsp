@@ -148,7 +148,14 @@ pub async fn execute_impact(
         notes: split_project_note(&abs, &workspace_root)
             .into_iter()
             .collect(),
-        ..summarize_impact(&symbol, origin_uri, origin_position, references, options)
+        ..summarize_impact(
+            &symbol,
+            origin_uri,
+            origin_position,
+            references,
+            &workspace_root,
+            options,
+        )
     })
 }
 
@@ -212,12 +219,14 @@ pub fn locate_references(
         .collect()
 }
 
-/// Reports the part of the ranked `references` that `options` ask for.
+/// Reports the part of the ranked `references` that `options` ask for. Only those in
+/// `workspace_root` come with their line of code.
 pub fn summarize_impact(
     symbol: &str,
     origin_uri: String,
     origin_position: Position,
     references: BTreeSet<LocatedReference>,
+    workspace_root: &Path,
     options: &ImpactOptions,
 ) -> ImpactSummary {
     let compile = |patterns: &[String]| -> Vec<PathPattern> {
@@ -262,7 +271,7 @@ pub fn summarize_impact(
     } else {
         options.limit.min(MAX_IMPACT_LIMIT)
     };
-    let mut source = SourceLines::default();
+    let mut source = SourceLines::new(workspace_root);
     let references: Vec<ImpactReference> = selected
         .into_iter()
         .skip(options.offset)
@@ -406,7 +415,7 @@ mod tests {
         };
         let root = root();
         let references = locate_references(raw, &root, Some(&root));
-        summarize_impact("compute", String::new(), origin, references, options)
+        summarize_impact("compute", String::new(), origin, references, &root, options)
     }
 
     fn sample() -> Value {

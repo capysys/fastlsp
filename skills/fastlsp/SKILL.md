@@ -43,7 +43,7 @@ Keep using text search for strings, comments, configuration files and other lang
    [warning: language server still indexing — results may be incomplete; retry in a moment]
    ```
 
-4. **Work inside the project.** Relative paths start at the working directory, and files outside the enclosing repository are rejected.
+4. **Work inside the project.** Relative paths start at the working directory. Files outside the enclosing repository are rejected, and so are links that lead there and files above 16 MiB.
 5. **Save first.** fastlsp reads files from disk.
 
 | Exit code | Meaning |
@@ -125,7 +125,7 @@ src/lsp/fuzzy.rs (3), src/daemon/server/handlers.rs (2)
 
 `fastlsp context <FILE> <SYMBOL> [--line <LINE>] [--json]`
 
-Prints the resolved signature, the documentation and the first lines of the definition.
+Prints the resolved signature, the documentation and the first lines of the definition. For a definition outside of the repository, such as one in an installed library, it only prints the location.
 
 ## outline
 
@@ -163,6 +163,7 @@ Language Servers:
 
 - `Daemon status:  stopped` is normal. The next call starts the daemon.
 - `[MISSING]` only matters for the languages of the project, and one server per language is enough. Ask before you install one.
+- `not run: <path>` names a server that comes with the project. It, the project's own TypeScript version and its Python environment are only used if the user lists the project in `trusted_workspaces` of the global configuration. A `partial` check can have the same cause. This is the decision of the user: ask, and do not edit that file yourself.
 - `fastlsp status` shows the running daemon, its language servers and their memory use, and `fastlsp stop` stops it. The next call starts a fresh one.
 
 ## MCP server

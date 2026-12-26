@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -9,7 +8,7 @@ use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::verdict::CheckStatus;
 use crate::stats::{detect_client, record_for_client};
 use crate::tools::check::{describe_errors_elsewhere, execute_check, failed_check, short_reason};
-use crate::tools::{format_path_display, ToolBackend};
+use crate::tools::{confine_to_current_workspace, format_path_display, ToolBackend};
 
 /// Executes the post-edit hook `fastlsp hook --file <path>` and returns the status of the check.
 ///
@@ -30,7 +29,8 @@ pub async fn execute_hook(file: &Path) -> Result<CheckStatus> {
         }
     };
 
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = confine_to_current_workspace(file)
+        .map_or_else(|_| file.to_path_buf(), |(canonical, _)| canonical);
     let cwd = std::env::current_dir().ok();
     let report = format_hook_report(&summary, &canonical, cwd.as_deref());
     if summary.status != CheckStatus::Unavailable {

@@ -456,7 +456,10 @@ approval = \"auto\"
 fn live_rust_analyzer_end_to_end_when_available() {
     let daemon = IsolatedDaemon::new();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let servers = fastlsp::daemon::registry::detect_installed_servers(Some(manifest_dir));
+    let servers = fastlsp::daemon::registry::detect_installed_servers(
+        Some(manifest_dir),
+        &fastlsp::daemon::registry::GlobalConfig::default(),
+    );
     let ra_path = servers
         .iter()
         .find(|s| s.preset_id == "rust-analyzer" && s.installed)

@@ -8,7 +8,6 @@ pub mod sources;
 pub mod tsconfig;
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,10 +16,10 @@ use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::client::{send_daemon_request, PersistentConnection};
+use crate::daemon::files::{read_source_text, read_text_within};
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::root::{confine_path_in_workspace, resolve_workspace_root};
 use crate::daemon::server::{DaemonConfig, DaemonState};
-use crate::daemon::sync::read_source_text;
 use crate::error::{FastLspError, Result};
 use crate::ipc::IpcRequest;
 use crate::lsp::encoding::Position;
@@ -213,16 +212,26 @@ pub fn format_path_display(path: &Path, cwd: Option<&Path>) -> String {
 
 /// Lines of the source files quoted in one response, so that any number of locations in
 /// the same file cost a single read.
-#[derive(Default)]
+///
+/// Language servers also name files outside of the workspace, such as the source code of
+/// dependencies. Those are not read, because a project can make its server name any file.
 pub struct SourceLines {
+    workspace_root: PathBuf,
     files: HashMap<PathBuf, Vec<String>>,
 }
 
 impl SourceLines {
-    /// Returns all lines of `path`, or none if it cannot be read.
+    pub fn new(workspace_root: &Path) -> Self {
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            files: HashMap::new(),
+        }
+    }
+
+    /// Returns all lines of `path`, or none if it cannot be read or is outside of the workspace.
     pub fn lines(&mut self, path: &Path) -> &[String] {
         if !self.files.contains_key(path) {
-            let content = fs::read_to_string(path).unwrap_or_default();
+            let content = read_text_within(&self.workspace_root, path).unwrap_or_default();
             let lines = content.lines().map(ToString::to_string).collect();
             self.files.insert(path.to_path_buf(), lines);
         }
@@ -252,6 +261,23 @@ impl SourceLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn files_outside_of_the_workspace_are_not_quoted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let secret = tmp.path().join("secret.py");
+        fs::write(&secret, "password = 1\n").unwrap();
+        for path in [&secret, &root.join("../secret.py")] {
+            assert!(SourceLines::new(&root).lines(path).is_empty());
+        }
+        assert_eq!(
+            SourceLines::new(tmp.path()).lines(&secret),
+            ["password = 1"]
+        );
+    }
 
     #[test]
     fn source_lines_are_read_once_per_file() {
@@ -259,7 +285,7 @@ mod tests {
         let file = tmp.path().join("lib.rs");
         fs::write(&file, "fn a() {}\r\n\n    let long_name = 1;\n").unwrap();
 
-        let mut source = SourceLines::default();
+        let mut source = SourceLines::new(tmp.path());
         assert_eq!(
             source.read_line_snippet(&file, 0, 100).as_deref(),
             Some("fn a() {}")

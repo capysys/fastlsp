@@ -84,17 +84,17 @@ It exits with 0 for `complete`, even if there are errors, with 3 for `partial` a
 
 fastlsp looks for a server in this order:
 
-1. `.venv`, `venv` or `.conda` (Python) and `node_modules/.bin` (TypeScript, JavaScript) in the project, then in its parent directories up to the root of the git repository.
+1. In a [trusted workspace](#trusted-workspaces): `.venv`, `venv` or `.conda` (Python) and `node_modules/.bin` (Python, TypeScript, JavaScript) in the project, then in its parent directories up to the root of the git repository. Outside of git, only in the project itself.
 2. The `PATH` of the CLI command or MCP server that sends the request.
 3. The `PATH` the daemon was started with.
 
-A server in the project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where.
+A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where, and which servers of an untrusted project it leaves alone.
 
 Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
 
 ### Global configuration
 
-Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/config.toml` or `~/.config/fastlsp/config.toml` elsewhere.
+Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/config.toml` or `~/.config/fastlsp/config.toml` elsewhere. `fastlsp doctor` prints it. If none of these variables holds an absolute path, there is no global configuration.
 
 ```toml
 # Preferred server per language: typescript, python, rust or go.
@@ -102,10 +102,33 @@ Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/
 [presets]
 python = "pyright"
 
-# Absolute paths that a repository configuration is allowed to select.
 [security]
+# Directories whose own tools may run.
+trusted_workspaces = ["/home/me/work", "/home/me/oss/fastlsp"]
+# Further environment variables for language servers.
+pass_env = ["DATABASE_URL"]
+# Absolute paths that a repository configuration is allowed to select.
 allowlisted_binaries = ["/opt/custom/lsp-server"]
 ```
+
+Run `fastlsp stop` after changing the file, so that language servers start again with the new settings.
+
+### Trusted workspaces
+
+Programs that come with a project, such as `node_modules/.bin/vtsls` or `.venv/bin/basedpyright`, can do anything your account can. fastlsp only runs them, and lets language servers use the TypeScript version and Python environment of the project, if the project is in `trusted_workspaces`. An entry is an absolute path and covers everything below it. If it is only a package of a repository, tools of the rest of the repository stay unused. On Windows, write it in single quotes: `'C:\Users\me\work'`.
+
+Without that, fastlsp uses the servers on your `PATH`. The result of `check` is `partial` if it would differ, and says why:
+
+- The project has a Python environment. Its packages were not used, so an import of one of them looks like an error.
+- The project has another version of TypeScript than the server.
+
+If the only server is one of the project, the error names it.
+
+### Environment variables
+
+Language servers get the variables they are known to need, such as `PATH`, `HOME`, proxies without a password, and those of Cargo, Go, Node.js, Python and C compilers. Everything else is left out, above all names that contain `TOKEN`, `SECRET`, `PASSW`, `KEY`, `AUTH` or `SSH`. Paths in a workspace that is not trusted are removed from most of the others. If a build script or a private registry needs one of them, list its name in `pass_env`. `src/environment.rs` has the whole list.
+
+The daemon keeps the variables it was started with. To change one, run `fastlsp stop`, and the next call starts a new daemon.
 
 ### Repository configuration
 
@@ -158,7 +181,7 @@ fastlsp stop             # or: fastlsp daemon --stop
 
 `fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, it waits for a run of `cargo check` that began after the call, up to the limit for loading a project.
 
-For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace. If files are left out, for example because they are not UTF-8 text, the result is `partial` and says why. Checking such a file by itself is an error.
+For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
 
 ### Status of a check
 
@@ -176,6 +199,7 @@ Other reasons for `partial`:
 - The configuration is broken, for example `tsconfig.json` extends a file that does not exist. The language servers fall back to defaults that hide errors.
 - A Rust file has no errors, but other files of the workspace do. The compiler may have stopped before it got to the file.
 - The file is not part of any crate.
+- The project has a TypeScript version or a Python environment of its own that was not used, because it is not a [trusted workspace](#trusted-workspaces).
 - The log of `rust-analyzer` does not tell whether the compiler reported errors without a location.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 
@@ -206,6 +230,7 @@ These limits apply:
 | --- | --- |
 | Warm language servers | 6, least recently used is evicted (`FASTLSP_MAX_SERVERS`) |
 | Open documents per language server | 128, least recently used is closed |
+| Size of a file | 16 MiB, larger ones are not read |
 | Diagnostics for files outside the workspace | 64 files |
 | Reference lines per `impact` call | 500 |
 | Symbols listed by `outline` | 200, innermost are omitted first |

@@ -9,12 +9,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::daemon::root::Language;
+use crate::daemon::files::read_text_within;
+use crate::daemon::root::{is_file_on_disk, Language};
 
 const DEFAULT_CONFIG: &str = "tsconfig.json";
-
-/// Larger files are certainly not configurations written by hand.
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Names listed in a note. Any further ones are only counted.
 const MAX_LISTED_CONFIGS: usize = 5;
@@ -32,8 +30,8 @@ pub fn split_project_note(file: &Path, workspace_root: &Path) -> Option<String> 
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(workspace_root))
-        .find(|dir| dir.join(DEFAULT_CONFIG).is_file())?;
-    let configs = secondary_configs(project);
+        .find(|dir| is_file_on_disk(&dir.join(DEFAULT_CONFIG)))?;
+    let configs = secondary_configs(project, workspace_root);
     if configs.is_empty() {
         return None;
     }
@@ -49,8 +47,9 @@ pub fn split_project_note(file: &Path, workspace_root: &Path) -> Option<String> 
 
 /// Returns the sorted names of the `tsconfig.*.json` files in `dir` that define projects of
 /// their own, or none if `tsconfig.json` is an ordinary configuration.
-fn secondary_configs(dir: &Path) -> Vec<String> {
-    let Some(root) = read_config(&dir.join(DEFAULT_CONFIG)) else {
+fn secondary_configs(dir: &Path, workspace_root: &Path) -> Vec<String> {
+    let read = |name: &str| parse_jsonc(&read_text_within(workspace_root, &dir.join(name)).ok()?);
+    let Some(root) = read(DEFAULT_CONFIG) else {
         return Vec::new();
     };
     let list = |name: &str| root[name].as_array();
@@ -70,10 +69,7 @@ fn secondary_configs(dir: &Path) -> Vec<String> {
         })
         .collect();
     // Shared settings that others extend do not select any files themselves.
-    let siblings: Vec<Value> = configs
-        .iter()
-        .filter_map(|name| read_config(&dir.join(name)))
-        .collect();
+    let siblings: Vec<Value> = configs.iter().filter_map(|name| read(name)).collect();
     for config in siblings.iter().chain([&root]) {
         let extended = &config["extends"];
         let several = extended.as_array().into_iter().flatten();
@@ -84,13 +80,6 @@ fn secondary_configs(dir: &Path) -> Vec<String> {
         }
     }
     configs.into_iter().collect()
-}
-
-fn read_config(path: &Path) -> Option<Value> {
-    if fs::metadata(path).ok()?.len() > MAX_CONFIG_BYTES {
-        return None;
-    }
-    parse_jsonc(&fs::read_to_string(path).ok()?)
 }
 
 /// Parses JSON that may contain comments, trailing commas and a byte order mark.

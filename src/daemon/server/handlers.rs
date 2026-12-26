@@ -14,7 +14,7 @@ use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
 use super::session::{run_blocking, WorkspaceSession};
 use super::{lock, DaemonState};
-use crate::daemon::root::{is_path_within_root, Language};
+use crate::daemon::root::{is_file_on_disk, is_path_within_root, Language};
 use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
@@ -280,13 +280,17 @@ impl DaemonState {
     /// Syncs the file named by the `file` and `workspace_root` parameters.
     async fn sync_requested_file(&self, req: &IpcRequest) -> Result<SyncedDocument> {
         let file = required_str_param(&req.params, "file")?;
-        let workspace_root = optional_path_param(&req.params, "workspace_root");
-        self.ensure_synced_file(
-            Path::new(file),
-            workspace_root.as_deref(),
-            req.client_path.as_deref(),
-        )
-        .await
+        // Guessing it from the file would let a link in the path move it.
+        let workspace_root = optional_path_param(&req.params, "workspace_root")
+            .ok_or(DaemonError::MissingParameter("workspace_root"))?;
+        if !workspace_root.is_absolute() {
+            return Err(FastLspError::SecurityPolicy(format!(
+                "workspace root '{}' is not an absolute path",
+                workspace_root.display()
+            )));
+        }
+        self.ensure_synced_file(Path::new(file), &workspace_root, req.client_path.as_deref())
+            .await
     }
 }
 
@@ -362,7 +366,7 @@ fn is_independent_target(uri: &str, target: QueryTarget<'_>) -> bool {
         matches!(name, Some("tests" | "benches" | "examples"))
             && dir
                 .parent()
-                .is_some_and(|package| package.join("Cargo.toml").is_file())
+                .is_some_and(|package| is_file_on_disk(&package.join("Cargo.toml")))
     });
     let checked = match target {
         QueryTarget::File(uri) => uri_to_path(uri).ok(),
@@ -523,10 +527,24 @@ mod tests {
             failure("protocol error: missing required parameter 'symbol'")
         );
 
-        state.shutdown_all_sessions().await;
-        let file = std::env::current_dir().unwrap().join("src").join("lib.rs");
         assert_eq!(
-            respond("lsp/outline", json!({ "file": file })).await,
+            respond("lsp/outline", json!({ "file": "a.rs" })).await,
+            failure("protocol error: missing required parameter 'workspace_root'")
+        );
+        assert_eq!(
+            respond(
+                "lsp/check",
+                json!({ "file": "a.rs", "workspace_root": "x" })
+            )
+            .await,
+            failure("security policy violation: workspace root 'x' is not an absolute path")
+        );
+
+        state.shutdown_all_sessions().await;
+        let root = std::env::current_dir().unwrap();
+        let params = json!({ "file": root.join("src/lib.rs"), "workspace_root": root });
+        assert_eq!(
+            respond("lsp/outline", params).await,
             failure("daemon unavailable: the daemon is shutting down")
         );
     }

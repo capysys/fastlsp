@@ -77,6 +77,15 @@ const TESTS: &[(&str, fn())] = &[
         "unix_daemon_is_detached_exclusive_and_stops_on_sigterm",
         unix_daemon_is_detached_exclusive_and_stops_on_sigterm,
     ),
+    (
+        "servers_that_need_too_much_memory_are_stopped",
+        servers_that_need_too_much_memory_are_stopped,
+    ),
+    #[cfg(windows)]
+    (
+        "windows_servers_do_not_outlive_a_killed_daemon",
+        windows_servers_do_not_outlive_a_killed_daemon,
+    ),
     #[cfg(target_os = "linux")]
     (
         "linux_servers_do_not_outlive_a_killed_daemon",
@@ -407,6 +416,40 @@ fn unix_daemon_is_detached_exclusive_and_stops_on_sigterm() {
     wait_until("socket cleanup and server shutdown", || {
         !socket.exists() && workspace.count("exit") == 1
     });
+}
+
+fn servers_that_need_too_much_memory_are_stopped() {
+    for (limit, stopped) in [
+        (DaemonConfig::default().max_child_rss_bytes, false),
+        (1, true),
+    ] {
+        let workspace = Workspace::new("echo");
+        let file = workspace.write("main.ts", "export const a = 1;\n");
+        let daemon = Daemon::with_config(DaemonConfig {
+            max_child_rss_bytes: limit,
+            ..DaemonConfig::default()
+        });
+        daemon.check(&file);
+        daemon.enforce_limits();
+        assert_eq!(daemon.server_pids().is_empty(), stopped);
+        if stopped {
+            wait_until("server to be told to exit", || workspace.count("exit") == 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_servers_do_not_outlive_a_killed_daemon() {
+    // The helper takes no notice of the server or the daemon, so only Windows can stop it.
+    let workspace = Workspace::new("starts-helper");
+    workspace.write("main.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let checked = cli.run(&["check", "main.ts"]);
+    assert!(workspace.helper_is_running(), "{checked:?}");
+
+    let daemon = cli.status()["status"]["pid"].as_u64().expect("daemon pid");
+    crash_process(u32::try_from(daemon).expect("valid pid"));
+    wait_until("helper to be terminated", || !workspace.helper_is_running());
 }
 
 #[cfg(target_os = "linux")]

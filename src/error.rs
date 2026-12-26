@@ -23,6 +23,9 @@ pub enum FastLspError {
     #[error("not a UTF-8 text file: {}", .0.display())]
     NotText(PathBuf),
 
+    #[error("file is larger than {} MiB: {}", limit / (1024 * 1024), path.display())]
+    FileTooLarge { path: PathBuf, limit: u64 },
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -60,12 +63,14 @@ pub enum FastLspError {
     #[error("unsupported language for path: {0}")]
     LanguageUnsupported(String),
 
-    #[error("no language server binary found for {language}; tried: {}; install one with: {install_hint}", tried.join(", "))]
+    #[error("no language server binary found for {language}; tried: {}; install one with: {install_hint}{}", tried.join(", "), describe_ignored(ignored.as_deref()))]
     ServerNotFound {
         language: String,
         tried: Vec<String>,
         /// Command that installs a suitable server.
         install_hint: String,
+        /// One that was found in a workspace that the user does not trust.
+        ignored: Option<PathBuf>,
     },
 
     #[error("LSP server error ({code}): {message}")]
@@ -95,6 +100,13 @@ pub enum FastLspError {
 
     #[error("{0}")]
     Update(String),
+}
+
+fn describe_ignored(server: Option<&Path>) -> String {
+    server.map_or_else(String::new, |path| {
+        let path = path.display();
+        format!("; the one in the workspace only runs with trusted_workspaces: {path}")
+    })
 }
 
 impl FastLspError {
@@ -172,15 +184,20 @@ mod tests {
             message: r"file not found: \\?\C:\repo\a.py".to_string(),
         };
         assert_eq!(daemon.user_message(), r"file not found: C:\repo\a.py");
-        let missing = FastLspError::ServerNotFound {
+        let missing = |ignored| FastLspError::ServerNotFound {
             language: "go".to_string(),
             tried: vec!["gopls".to_string()],
             install_hint: "go install golang.org/x/tools/gopls@latest".to_string(),
+            ignored,
         };
+        let message = "no language server binary found for go; tried: gopls; \
+             install one with: go install golang.org/x/tools/gopls@latest";
+        assert_eq!(missing(None).user_message(), message);
         assert_eq!(
-            missing.user_message(),
-            "no language server binary found for go; tried: gopls; \
-             install one with: go install golang.org/x/tools/gopls@latest"
+            missing(Some(PathBuf::from("bin/gopls"))).user_message(),
+            format!(
+                "{message}; the one in the workspace only runs with trusted_workspaces: bin/gopls"
+            )
         );
     }
 

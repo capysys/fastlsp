@@ -1,6 +1,5 @@
 //! A single language server session and how it is started.
 
-use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,10 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
-use crate::daemon::registry::{
-    default_global_config_path, load_global_config, parse_repo_config, resolve_server,
-    GlobalConfig, RepoConfig, SearchPath,
-};
+use crate::daemon::registry::{load_repo_config, load_user_config, resolve_server, SearchPath};
 use crate::daemon::root::{
     cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
 };
@@ -296,8 +292,8 @@ impl DaemonState {
         let (language, root) = (key.language, key.manifest_root.clone());
         let search = SearchPath::from_env(client_path);
         let (resolved, git_head, (project_root, diagnostics_root)) = run_blocking(move || {
-            let global_cfg = load_global_config(&default_global_config_path())?;
-            let repo_cfg = load_repo_config_if_present(&root, &global_cfg)?;
+            let global_cfg = load_user_config()?;
+            let repo_cfg = load_repo_config(&root, &global_cfg)?;
             let resolved =
                 resolve_server(language, &root, &global_cfg, repo_cfg.as_ref(), &search)?;
             let roots = project_roots(language, &root)?;
@@ -369,21 +365,10 @@ pub(super) async fn run_blocking<T: Send + 'static>(
         .map_err(DaemonError::BackgroundTask)?
 }
 
-fn load_repo_config_if_present(
-    manifest_root: &Path,
-    global: &GlobalConfig,
-) -> Result<Option<RepoConfig>> {
-    let repo_file = manifest_root.join("fastlsp.toml");
-    if !repo_file.is_file() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&repo_file)?;
-    Ok(Some(parse_repo_config(&raw, global)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn cargo_workspaces_are_one_project_with_and_without_git() {

@@ -8,7 +8,7 @@ use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
 use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
-use crate::tools::sources::{collect_source_files, plan_check, CheckUnit};
+use crate::tools::sources::{collect_source_files, plan_check, CheckUnit, SkippedFiles};
 use crate::tools::{
     confine_to_current_workspace, format_path_display, format_uri_display, ToolBackend,
 };
@@ -32,8 +32,8 @@ pub struct CheckTarget {
     pub kind: ScopeKind,
     /// Requests that together cover the target. Never empty.
     pub units: Vec<CheckUnit>,
-    /// Source files in the requested directory that are not UTF-8 text.
-    pub skipped_files: usize,
+    /// Source files in the requested directory that cannot be checked.
+    pub skipped: SkippedFiles,
     /// The directory is too large to look at all of its files.
     pub truncated: bool,
 }
@@ -49,7 +49,7 @@ impl CheckTarget {
             kind: self.kind,
             path: self.path.display().to_string(),
             files_checked,
-            files_total: self.skipped_files
+            files_total: self.skipped.total()
                 + self.units.iter().map(|unit| unit.files).sum::<usize>(),
         }
     }
@@ -76,20 +76,20 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
             workspace_root,
             kind: ScopeKind::File,
             units: vec![unit],
-            skipped_files: 0,
+            skipped: SkippedFiles::default(),
             truncated: false,
         });
     }
 
     if canonical.is_dir() {
-        let found = collect_source_files(&canonical);
+        let found = collect_source_files(&canonical, &workspace_root);
         if found.files.is_empty() {
             let mut message = format!(
                 "no supported source files found under {}",
                 canonical.display()
             );
-            if found.skipped > 0 {
-                message.push_str(&format!(" ({})", describe_skipped(found.skipped)));
+            if let Some(skipped) = found.skipped.describe() {
+                message.push_str(&format!(" ({skipped})"));
             }
             return Err(FastLspError::LanguageUnsupported(message));
         }
@@ -98,7 +98,7 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
             workspace_root,
             kind: ScopeKind::Directory,
             units: plan_check(&found.files),
-            skipped_files: found.skipped,
+            skipped: found.skipped,
             truncated: found.truncated,
         });
     }
@@ -269,8 +269,7 @@ impl Merged {
             }
             (None, None) => Verdict::complete(),
         };
-        if target.skipped_files > 0 {
-            let skipped = describe_skipped(target.skipped_files);
+        if let Some(skipped) = target.skipped.describe() {
             verdict = match verdict.reason {
                 Some(reason) => Verdict {
                     reason: Some(format!("{skipped}; {reason}")),
@@ -289,7 +288,7 @@ impl Merged {
             .saturating_sub(summary.diagnostics.len());
         summary.overflow_notice = (summary.truncated_count > 0)
             .then(|| format!("...and {} more", summary.truncated_count));
-        summary.skipped_files = target.skipped_files;
+        summary.skipped_files = target.skipped.total();
         summary.scope = Some(target.scope(self.files_complete));
         summary.set_verdict(verdict);
         Ok(summary)
@@ -299,7 +298,9 @@ impl Merged {
 /// Describes a check that failed, so that this is not mistaken for a result.
 pub fn failed_check(path: Option<&Path>, err: &FastLspError) -> DiagnosticsSummary {
     let path = path.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let kind = if path.is_dir() {
+    // Looking at a rejected path could open just what it was rejected for.
+    let is_rejected = matches!(err, FastLspError::SecurityPolicy(_));
+    let kind = if !is_rejected && path.is_dir() {
         ScopeKind::Directory
     } else {
         ScopeKind::File
@@ -320,11 +321,6 @@ pub fn failed_check(path: Option<&Path>, err: &FastLspError) -> DiagnosticsSumma
 fn describe_files(count: usize) -> String {
     let noun = if count == 1 { "file" } else { "files" };
     format!("{count} {noun}")
-}
-
-fn describe_skipped(count: usize) -> String {
-    let noun = if count == 1 { "file" } else { "files" };
-    format!("skipped {count} non-UTF-8/binary {noun}")
 }
 
 /// Enforces the hard top-20 cap defensively on any `DiagnosticsSummary`.
@@ -473,7 +469,7 @@ mod tests {
             workspace_root: PathBuf::from("/repo"),
             kind: ScopeKind::Directory,
             units,
-            skipped_files: 0,
+            skipped: SkippedFiles::default(),
             truncated: false,
         }
     }
@@ -613,13 +609,13 @@ mod tests {
     fn files_left_out_make_a_directory_partial() {
         let clean = || Ok(result(Verdict::complete(), Vec::new()));
         let mut target = directory(vec![unit("a.py", 1)]);
-        target.skipped_files = 2;
+        target.skipped.not_text = 2;
         let skipped = merge(&target, vec![clean()]).unwrap();
         assert_eq!(
             format_check_text(&skipped, None),
             "[status: partial | scope: 1 of 3 files in /repo | skipped 2 non-UTF-8/binary files]"
         );
-        target.skipped_files = 0;
+        target.skipped.not_text = 0;
         target.truncated = true;
         let truncated = merge(&target, vec![clean()]).unwrap();
         assert_eq!(truncated.status, CheckStatus::Partial);

@@ -12,7 +12,8 @@ use crate::daemon::client::{
 };
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
-    default_global_config_path, detect_installed_servers, ServerDetection,
+    default_global_config_path, detect_installed_servers, load_user_config, GlobalConfig,
+    ServerDetection,
 };
 use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
 use crate::error::Result;
@@ -470,7 +471,11 @@ async fn handle_daemon(args: DaemonArgs) -> Result<()> {
 
 async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let servers = detect_installed_servers(Some(&cwd));
+    let global = load_user_config().unwrap_or_else(|err| {
+        eprintln!("warning: {}", err.user_message());
+        GlobalConfig::default()
+    });
+    let servers = detect_installed_servers(Some(&cwd), &global);
     let daemon_status = query_daemon_status_if_running().await;
     let wsl2_mnt_warning = detect_wsl2_mnt_pitfall(&cwd);
 
@@ -481,7 +486,10 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         arch: std::env::consts::ARCH,
         ipc_endpoint: ipc_endpoint_display(),
         log_dir: default_log_dir().display().to_string(),
-        global_config_path: default_global_config_path().display().to_string(),
+        global_config_path: default_global_config_path().map_or_else(
+            || "none, because this user has no home directory".to_string(),
+            |path| path.display().to_string(),
+        ),
         cwd: cwd.display().to_string(),
         wsl2_mnt_warning,
         daemon_running: daemon_status.is_some(),
@@ -535,6 +543,13 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
                 srv.install_hint
                     .as_deref()
                     .unwrap_or("see its documentation")
+            );
+        }
+        if let Some(path) = &srv.ignored_path {
+            println!(
+                "            not run: {}; add the project to trusted_workspaces in the global config \
+                 to use it",
+                display_path(path)
             );
         }
     }

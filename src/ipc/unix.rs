@@ -47,8 +47,13 @@ fn ensure_private_dir() -> Result<PathBuf> {
         }
         return Err(FastLspError::Io(err));
     }
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    make_private(&dir)?;
     Ok(dir)
+}
+
+/// Keeps other users out of `dir`. This fails if it belongs to one of them.
+fn make_private(dir: &Path) -> Result<()> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(sandbox_or_io)
 }
 
 /// Fails if `socket` does not fit into a socket address, which holds about 100 bytes. The error of
@@ -182,6 +187,8 @@ impl StartupLock {
 pub fn spawn_detached_daemon(exe: &Path) -> Result<()> {
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "--foreground"])
+        .env_clear()
+        .envs(crate::environment::for_daemon())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -438,6 +445,18 @@ mod tests {
         assert!(run_ps(&["-o", "pid=", "-p", &own]).is_some_and(|out| out.trim() == own));
         // No process has this ID.
         assert_eq!(run_ps(&["-o", "pid=", "-p", "99999999"]), None);
+    }
+
+    #[test]
+    fn other_users_have_no_access_to_the_socket_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fastlsp");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        make_private(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(make_private(&tmp.path().join("missing")).is_err());
     }
 
     #[test]

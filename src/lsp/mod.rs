@@ -6,5 +6,6 @@ pub mod fuzzy;
 pub mod masking;
 pub mod readiness;
 pub mod settle;
+pub mod untrusted;
 pub mod uri;
 pub mod verdict;
