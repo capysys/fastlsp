@@ -51,6 +51,15 @@ fn ensure_private_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Fails if `socket` does not fit into a socket address, which holds about 100 bytes. The error of
+/// the system would name neither the path nor a way out.
+fn check_socket_length(socket: &Path) -> Result<()> {
+    match std::os::unix::net::SocketAddr::from_pathname(socket) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(DaemonError::SocketPathTooLong(socket.to_path_buf()).into()),
+    }
+}
+
 /// Listening daemon socket together with the lock proving that this process owns it.
 ///
 /// Dropping the server removes the socket file and then releases the lock.
@@ -73,6 +82,7 @@ impl UnixServer {
     /// owns it. The lock file itself is never deleted: removing it would let two
     /// processes lock different files under the same name.
     pub fn bind_at(socket: &Path) -> Result<Self> {
+        check_socket_length(socket)?;
         let mut lock_name = socket.as_os_str().to_owned();
         lock_name.push(".lock");
         let lock = lock_file(Path::new(&lock_name), libc::LOCK_EX | libc::LOCK_NB).map_err(
@@ -112,6 +122,7 @@ impl Drop for UnixServer {
 /// Connects a CLI shim client to the user-scoped Unix domain socket.
 pub async fn connect_unix_client() -> Result<UnixStream> {
     let path = socket_path();
+    check_socket_length(&path)?;
     match UnixStream::connect(&path).await {
         Ok(stream) => Ok(stream),
         Err(err) if is_sandbox_permission_error(&err) => {
@@ -427,6 +438,21 @@ mod tests {
         assert!(run_ps(&["-o", "pid=", "-p", &own]).is_some_and(|out| out.trim() == own));
         // No process has this ID.
         assert_eq!(run_ps(&["-o", "pid=", "-p", "99999999"]), None);
+    }
+
+    #[test]
+    fn socket_path_that_is_too_long_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("d".repeat(120)).join("d.sock");
+        fs::create_dir(socket.parent().unwrap()).unwrap();
+        let Err(err) = UnixServer::bind_at(&socket) else {
+            panic!("no system has room for this path");
+        };
+        assert!(
+            matches!(&err, FastLspError::Daemon(DaemonError::SocketPathTooLong(path)) if *path == socket),
+            "{err}"
+        );
+        assert!(err.to_string().contains("XDG_RUNTIME_DIR"), "{err}");
     }
 
     #[tokio::test]

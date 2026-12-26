@@ -29,7 +29,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Python and Go files are analyzed again after a change in a file they import.
 - A Rust check never uses a compiler run that began before the latest edit was read, and a check starts over if a source file changes before it is done.
 - In a Cargo workspace outside of a git repository, `check` on a directory reports the errors of all packages instead of only the first one.
-- Edits that keep the size and modification time of a file are noticed.
+- Edits that keep the size and modification time of a file are noticed. This includes files that a checked TypeScript or JavaScript file imports, for which `tsserver` relies on the modification time on macOS.
+- When the path of the Unix socket is too long, `check` and `hook` say so at once and are `unavailable`, instead of waiting for a daemon that cannot start. `XDG_RUNTIME_DIR` can be set to a shorter directory.
 - With `vtsls`, the end of a TypeScript or JavaScript file that became shorter no longer stays in effect. It could cause errors that do not exist, and hide that a function still in use was deleted.
 - An edit of a `tsconfig.json` or `jsconfig.json` restarts the TypeScript server, which could otherwise keep an old or unfinished version of a file that it extends. After edits of other JSON files, a check gives the server half a second to notice them.
 - Compiler errors without a location are no longer missed when the log of `rust-analyzer` arrives late.

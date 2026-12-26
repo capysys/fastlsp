@@ -18,11 +18,12 @@ use crate::daemon::root::{
     cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
 };
 use crate::daemon::sync::{
-    changed_files, is_relevant, is_tsserver_config, DocumentSyncState, SyncAction,
+    changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, SyncAction,
     WatchedFileEvent, WorkspaceWatcher,
 };
 use crate::error::{DaemonError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::readiness::QueryScope;
 use crate::lsp::uri::path_to_uri;
 
 /// Changed files compared with what the server knows before giving up on it.
@@ -138,6 +139,16 @@ impl WorkspaceSession {
         let is_edit = events
             .iter()
             .any(|event| is_relevant(&event.path, language) && !documents.is_synced(&event.path));
+        if self.client.capabilities().tsserver_requests {
+            for event in &events {
+                // It reliably notices on its own when a file is gone.
+                if event.change_type != FileChangeType::Deleted
+                    && is_relevant(&event.path, language)
+                {
+                    documents.note_unread(event.path.clone());
+                }
+            }
+        }
         let changes: Vec<_> = events
             .into_iter()
             .map(|event| (event.uri, event.change_type))
@@ -147,6 +158,26 @@ impl WorkspaceSession {
             documents.note_edit();
         } else {
             documents.note_change();
+        }
+        Ok(())
+    }
+
+    /// Makes `tsserver` read changed files again that are not open.
+    ///
+    /// Its own file watchers are no substitute. On macOS, they ignore a change that leaves the time
+    /// of modification as it was, and everywhere they may be later than the next request.
+    pub(super) async fn reload_unread_files(
+        &self,
+        documents: &mut DocumentSyncState,
+    ) -> Result<()> {
+        // It answers nothing until it has loaded the project, which may take longer than a request
+        // may. Until then, the files stay unread, so that no check is complete.
+        for path in documents.unread_files() {
+            if self.client.progress().is_loading(QueryScope::File) {
+                break;
+            }
+            self.client.reload_file(&path_to_uri(&path)?).await?;
+            documents.note_read(&path);
         }
         Ok(())
     }

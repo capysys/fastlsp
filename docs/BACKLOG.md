@@ -11,5 +11,6 @@ Ideas that came up while fixing false cleans for 0.7.2 and were left out on purp
 - **The harness for Go**, with `go vet` as the reference, and in CI on Linux and macOS.
 - **Configuration files below `build` and `dist`.** The watcher notices source files there, but not a `tsconfig.json` or `Cargo.toml`.
 - **Rust edits with a restored modification time.** `cargo` itself takes such a file for unchanged, and so does every check that relies on it.
-- **Closed files in TypeScript projects.** The servers notice their changes with watchers of their own. Announcing support for relative patterns would leave that to fastlsp, including `node_modules`.
+- **Closed files in TypeScript projects.** The servers notice new and deleted ones with watchers of their own, and are only told to read changed ones again. Announcing support for relative patterns would leave that to fastlsp, including `node_modules`.
 - **Cargo workspaces with members outside of the workspace directory.** Files there count as external, and only a limited number of external files is kept.
+- **A short socket path by itself.** Where `$XDG_RUNTIME_DIR` or the home directory is too long for a Unix socket, a directory below `/tmp` would do, if both sides check that it belongs to the user.

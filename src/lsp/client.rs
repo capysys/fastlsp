@@ -1156,6 +1156,21 @@ impl LspClient {
         Ok(())
     }
 
+    /// Makes `tsserver` read the file at `uri` from disk again, which must not be an open document.
+    /// Does nothing if the file is not part of a loaded project.
+    pub async fn reload_file(&self, uri: &str) -> Result<()> {
+        let file = uri_to_path(uri)?.to_string_lossy().replace('\\', "/");
+        self.request(
+            "workspace/executeCommand",
+            json!({
+                "command": TSSERVER_REQUEST_COMMAND,
+                "arguments": ["reload", { "file": file }]
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Returns why `tsserver` does not check `uri` like the compiler would, if it knows.
     ///
     /// It goes on with default options where `tsc` reports an invalid configuration, so errors

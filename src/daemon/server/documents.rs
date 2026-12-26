@@ -66,6 +66,7 @@ impl DaemonState {
 
         let mut documents = session.documents.lock().await;
         session.send_watched_events(&mut documents).await?;
+        session.reload_unread_files(&mut documents).await?;
         session.close_deleted(&mut documents).await?;
         session
             .update_other_documents(&mut documents, &canonical_file)

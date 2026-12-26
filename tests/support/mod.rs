@@ -605,6 +605,8 @@ pub mod fake_server {
                             "serverInfo": { "name": name },
                             "capabilities": {
                                 "textDocumentSync": 1,
+                                "executeCommandProvider": (self.behavior == "reads-once")
+                                    .then(|| json!({ "commands": ["typescript.tsserverRequest"] })),
                                 "diagnosticProvider": pull.then(|| json!({
                                     "interFileDependencies": true,
                                     "workspaceDiagnostics": false
@@ -640,6 +642,10 @@ pub mod fake_server {
                 "rust-analyzer/runFlycheck" => self.run_compiler(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
                     self.report(uri, version);
+                }
+                "workspace/executeCommand" => {
+                    let body = self.answer_tsserver_request(&message["params"]["arguments"]);
+                    respond(id, json!({ "body": body }));
                 }
                 "textDocument/diagnostic" if self.behavior == "rejects-pull" => send(&json!({
                     "jsonrpc": "2.0",
@@ -754,6 +760,31 @@ pub mod fake_server {
                 }
                 _ if !id.is_null() => respond(id, Value::Null),
                 _ => {}
+            }
+        }
+
+        /// Like `tsserver` when its file watchers miss a change: goes on with the content of
+        /// `rates.ts` that it read first, until it is asked to read the file again. An error in
+        /// there is one of every file.
+        fn answer_tsserver_request(&self, arguments: &Value) -> Value {
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let known = self.state.join("known-rates");
+            let request = arguments[0].as_str().unwrap_or_default();
+            let file = arguments[1]["file"].as_str().unwrap_or_default();
+            if !known.exists() || (request == "reload" && file.ends_with("/rates.ts")) {
+                fs::copy(root.join("rates.ts"), &known).expect("read rates.ts");
+            }
+            let text = fs::read_to_string(&known).expect("known content");
+            match request {
+                "projectInfo" => json!({ "languageServiceDisabled": false }),
+                "reload" => json!({ "reloadFinished": true }),
+                "semanticDiagnosticsSync" if text.contains("broken") => json!([{
+                    "start": { "line": 1, "offset": 1 },
+                    "end": { "line": 1, "offset": 2 },
+                    "category": "error",
+                    "text": "rates.ts is broken"
+                }]),
+                _ => json!([]),
             }
         }
 
@@ -905,6 +936,10 @@ pub mod fake_server {
                 }
                 // Like a server that has not got to the file yet.
                 "loads" => {}
+                "reads-once" => notify(
+                    "textDocument/publishDiagnostics",
+                    json!({ "uri": uri, "diagnostics": [] }),
+                ),
                 "hybrid" => {
                     publish(uri, None, "borrow of moved value");
                     publish(&format!("{folder}/sibling.ts"), None, "sibling error");

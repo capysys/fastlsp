@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -155,6 +155,8 @@ pub struct DocumentSyncState {
     changes: u64,
     /// How many of these may affect diagnostics.
     edits: u64,
+    /// Changed files that are not open and that `tsserver` has not read again yet.
+    unread: BTreeSet<PathBuf>,
 }
 
 impl Default for DocumentSyncState {
@@ -175,6 +177,7 @@ impl DocumentSyncState {
             uses: 0,
             changes: 0,
             edits: 0,
+            unread: BTreeSet::new(),
         }
     }
 
@@ -264,6 +267,29 @@ impl DocumentSyncState {
     /// Number of calls of [`Self::note_edit`].
     pub fn edits(&self) -> u64 {
         self.edits
+    }
+
+    /// Remembers that the server has to read the file at `path` again.
+    pub fn note_unread(&mut self, path: PathBuf) {
+        self.unread.insert(path);
+    }
+
+    /// Returns true if the server may work with old content of files that are not open.
+    pub fn has_unread(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
+    /// Returns the files for the server to read again. Open documents are left out, because their
+    /// content is sent.
+    pub fn unread_files(&mut self) -> Vec<PathBuf> {
+        let documents = &self.documents;
+        self.unread.retain(|path| !documents.contains_key(path));
+        self.unread.iter().cloned().collect()
+    }
+
+    /// Records that the server has read the file at `path`.
+    pub fn note_read(&mut self, path: &Path) {
+        self.unread.remove(path);
     }
 
     /// Returns the open documents other than `requested` with the content the server has.
@@ -565,6 +591,25 @@ mod tests {
         }
         let err = read_source_text(&tmp.path().join("gone.py")).unwrap_err();
         assert!(matches!(err, FastLspError::FileNotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn only_files_that_are_not_open_have_to_be_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (open, closed) = (root.join("open.ts"), root.join("closed.ts"));
+        fs::write(&open, "").unwrap();
+        let mut state = DocumentSyncState::new();
+        let pending = state.diff_file(&open, Language::TypeScript).unwrap();
+        state.commit(&pending, 0);
+
+        state.note_unread(open);
+        state.note_unread(closed.clone());
+        state.note_unread(closed.clone());
+        assert_eq!(state.unread_files(), std::slice::from_ref(&closed));
+        assert!(state.has_unread());
+        state.note_read(&closed);
+        assert!(!state.has_unread());
     }
 
     #[test]

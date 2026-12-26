@@ -46,6 +46,9 @@ const BINARY = path.resolve(opt.bin);
 if (!fs.existsSync(BINARY)) throw new Error(`${BINARY} not found, run: cargo build --release --locked`);
 const WINDOWS = process.platform === "win32";
 const SEARCH_PATH = [...opt.path.map((dir) => path.resolve(dir)), process.env.PATH ?? process.env.Path ?? ""].join(path.delimiter);
+// Unix sockets need a path of at most about 100 bytes, which the default `TMPDIR` of macOS uses up.
+const RUNTIME = WINDOWS ? null : fs.mkdtempSync("/tmp/fastlsp-");
+let runtimes = 0;
 const STATUS_BY_EXIT = { 0: ["complete"], 1: ["unavailable"], 3: ["partial", "stale"] };
 
 function find(name) {
@@ -243,7 +246,7 @@ class Worker {
     this.toolEnv = { ...process.env, CARGO_HOME: process.env.CARGO_HOME ?? path.join(realHome, ".cargo"), RUSTUP_HOME: process.env.RUSTUP_HOME ?? path.join(realHome, ".rustup") };
     for (const name of Object.keys(this.toolEnv)) if (name.toUpperCase() === "PATH") delete this.toolEnv[name];
     this.toolEnv.PATH = SEARCH_PATH;
-    this.env = { ...this.toolEnv, USERNAME: user, USER: user, HOME: home, XDG_RUNTIME_DIR: home, LOCALAPPDATA: home, APPDATA: home, FASTLSP_STATS_PATH: path.join(home, "stats.json"), FASTLSP_NO_UPDATE_CHECK: "1", FASTLSP_CLIENT: "truth-harness" };
+    this.env = { ...this.toolEnv, USERNAME: user, USER: user, HOME: home, XDG_RUNTIME_DIR: RUNTIME ? path.join(RUNTIME, `${runtimes++}`) : home, LOCALAPPDATA: home, APPDATA: home, FASTLSP_STATS_PATH: path.join(home, "stats.json"), FASTLSP_NO_UPDATE_CHECK: "1", FASTLSP_CLIENT: "truth-harness" };
     delete this.env.XDG_CONFIG_HOME;
     delete this.env.XDG_CACHE_HOME;
   }
@@ -428,6 +431,9 @@ function summarize(name, records) {
 // `concurrent` edits the code `editAfter` milliseconds into a check, and a bit later every round.
 // With `followed`, two more checks begin right before and after the edit.
 //
+// `busy` makes every check take at least `BUSY_MS`, however fast the machine is, by passing `fresh`
+// the amount of work. Otherwise checks end before the edit, and no answer is about the broken code.
+//
 // `slowLog` delays the log of the server by that many milliseconds.
 
 const FROZEN_TIME = new Date("2026-01-01T00:00:00Z");
@@ -438,7 +444,10 @@ const ANSWER_DELAY_MS = 250;
 /** Keep the compiler busy for about a second after it has read all files. `seed` defeats caches. */
 const slowRust = (seed) => `pub const SLOW: u64 = {\n    let mut x = ${seed}u64;\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`;
 
-const slowTypeScript = (seed) => `type Orders<T extends string, U extends string = T> = [T] extends [never] ? "" : U extends U ? \`\${U}\${Orders<Exclude<T, U>>}\` : never;\nexport type Slow = Orders<"a" | "b" | "c" | "d" | "e" | "f" | "g" | "${seed}">;\n`;
+/** Later than the last edit during a check by more than `ANSWER_DELAY_MS`. */
+const BUSY_MS = 800;
+
+const slowTypeScript = (seed, copies = 1) => `type Orders<T extends string, U extends string = T> = [T] extends [never] ? "" : U extends U ? \`\${U}\${Orders<Exclude<T, U>>}\` : never;\nexport type Slow = [${Array.from({ length: copies }, (_, copy) => `Orders<"a" | "b" | "c" | "d" | "e" | "f" | "g" | "${seed}-${copy}">`).join(", ")}];\n`;
 
 const RUST_CRATE = (name) => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`;
 const RUST_MEMBERS = {
@@ -480,8 +489,9 @@ const REGRESSIONS = [
   ...["src", "src/build", "src/dist"].map((folder) => ({
     ecosystem: "typescript",
     name: `edit of a closed dependency in ${folder} during a check`,
-    base: { ...withoutSources(TYPESCRIPT, ".ts"), [`${folder}/rates.ts`]: TS_RATE.fine, "src/user.ts": `import type { Slow } from "./slow";\n${TS_RATE_USER(`./${folder.slice(4)}/rates`.replace("//", "/"))}export const slow = (order: Slow): string => order;\nexport const wrong = (order: Slow): Slow | 1 => order;\n` },
-    fresh: (seed) => ({ "src/slow.ts": slowTypeScript(seed) }),
+    base: { ...withoutSources(TYPESCRIPT, ".ts"), [`${folder}/rates.ts`]: TS_RATE.fine, "src/user.ts": `import type { Slow } from "./slow";\n${TS_RATE_USER(`./${folder.slice(4)}/rates`.replace("//", "/"))}export const slow = (order: Slow): readonly string[] => order;\nexport const wrong = (order: Slow): Slow | 1 => order;\n` },
+    fresh: (seed, copies) => ({ "src/slow.ts": slowTypeScript(seed, copies) }),
+    busy: true,
     broken: { [`${folder}/rates.ts`]: TS_RATE.broken },
     target: "src/user.ts",
     concurrent: true,
@@ -562,8 +572,15 @@ async function runRegression(regression, index, temp) {
     worker.write(fresh(0), time);
     const deadline = Date.now() + 120_000;
     while ((await worker.ask("check", target)).code !== 0 && Date.now() < deadline);
+    let effort = 1;
+    for (let attempt = 1; regression.busy && attempt <= 8; attempt++) {
+      worker.write(fresh(-attempt, effort), time);
+      const { ms } = await worker.ask("check", target);
+      if (ms >= BUSY_MS) break;
+      effort += Math.ceil((effort * (BUSY_MS - ms)) / ms);
+    }
     for (let round = 1; round <= ROUNDS; round++) {
-      const working = fresh(round);
+      const working = fresh(round, effort);
       worker.write(working, time);
       if (regression.concurrent) {
         const ask = async () => ({ ...(await worker.ask("check", target)), at: Date.now() });
@@ -590,7 +607,9 @@ async function runRegression(regression, index, temp) {
     await worker.close();
   }
   result.seconds = Math.round((Date.now() - started) / 1000);
-  result.pass = result.answers > 0 && result.false_clean === 0 && result.missed_codes === 0 && result.false_alarms === 0;
+  // A few answers that happened to be late prove nothing.
+  const needed = regression.busy ? ROUNDS / 2 : 1;
+  result.pass = result.answers >= needed && result.false_clean === 0 && result.missed_codes === 0 && result.false_alarms === 0;
   return result;
 }
 
@@ -620,6 +639,7 @@ try {
     regressions = (await inTurns(tasks, WORKERS)).filter(Boolean);
   }
 } finally {
+  if (RUNTIME) fs.rmSync(RUNTIME, { recursive: true, force: true });
   // Servers may take a moment to let go of their directories.
   try {
     fs.rmSync(temp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });

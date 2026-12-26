@@ -305,7 +305,8 @@ async fn has_changed(
     }
     // Another request may have sent an edit in the meantime, so that nothing is unsent.
     let mut changed = !documents.is_current(&document.path, &document.snapshot)
-        || documents.edits() != document.edits;
+        || documents.edits() != document.edits
+        || documents.has_unread();
     let Some(unsent) = session.unsent_changes(&documents) else {
         return true;
     };

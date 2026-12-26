@@ -52,6 +52,15 @@ const TESTS: &[(&str, fn())] = &[
         edited_tsconfig_restarts_the_server,
     ),
     (
+        "closed_files_are_read_again_after_an_edit",
+        closed_files_are_read_again_after_an_edit,
+    ),
+    #[cfg(unix)]
+    (
+        "socket_path_that_is_too_long_is_reported",
+        socket_path_that_is_too_long_is_reported,
+    ),
+    (
         "hook_states_its_status_on_every_outcome",
         hook_states_its_status_on_every_outcome,
     ),
@@ -295,6 +304,52 @@ fn edited_tsconfig_restarts_the_server() {
     assert_eq!(workspace.count("initialize"), 2);
     check();
     assert_eq!(workspace.count("initialize"), 2);
+}
+
+fn closed_files_are_read_again_after_an_edit() {
+    let workspace = Workspace::new("reads-once");
+    workspace.write("rates.ts", "export const rate = 1;\n");
+    workspace.write("user.ts", "import { rate } from \"./rates\";\n");
+    let cli = Cli::new(&workspace);
+    let check = |expected: &str| {
+        let check = cli.run(&["check", "user.ts"]);
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+        let text = stdout(&check);
+        assert!(text.contains(expected), "{text}");
+    };
+    check("No diagnostics.");
+    workspace.write("rates.ts", "broken\n");
+    check("rates.ts is broken");
+    workspace.write("rates.ts", "export const rate = 2;\n");
+    check("No diagnostics.");
+}
+
+/// Such as below the default `TMPDIR` of macOS.
+#[cfg(unix)]
+fn socket_path_that_is_too_long_is_reported() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("main.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let runtime = workspace.root().join("node_modules").join("r".repeat(120));
+    for args in [
+        ["check", "main.ts"].as_slice(),
+        ["hook", "--file", "main.ts"].as_slice(),
+    ] {
+        let mut command = cli.command(args);
+        let output = command.env("XDG_RUNTIME_DIR", &runtime).output();
+        let output = output.expect("run fastlsp");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("unavailable"), "{text}");
+        assert!(text.contains("XDG_RUNTIME_DIR"), "{text}");
+        assert!(!text.contains("No diagnostics."), "{text}");
+    }
+    // Nothing was started that could not be reached.
+    assert_eq!(workspace.count("initialize"), 0);
 }
 
 fn hook_states_its_status_on_every_outcome() {
