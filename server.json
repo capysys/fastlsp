@@ -3,7 +3,7 @@
   "name": "io.github.capysys/fastlsp",
   "title": "fastlsp",
   "description": "Persistent polyglot LSP daemon and MCP server that keeps language servers warm for coding agents.",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "websiteUrl": "https://capysys.github.io/fastlsp/",
   "repository": {
     "url": "https://github.com/capysys/fastlsp",
@@ -14,7 +14,7 @@
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "fastlsp",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "transport": {
         "type": "stdio"
       },
