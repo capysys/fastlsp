@@ -4,113 +4,91 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
-use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
-use crate::lsp::uri::path_to_uri;
+use crate::lsp::verdict::CheckStatus;
 use crate::stats::{detect_client, record_for_client};
-use crate::tools::check::execute_check;
-use crate::tools::{format_path_display, ToolBackend, INDEXING_WARNING};
+use crate::tools::check::{describe_errors_elsewhere, execute_check, failed_check, short_reason};
+use crate::tools::{format_path_display, ToolBackend};
 
-/// Executes the post-edit hook `fastlsp hook --file <path>`.
+/// Executes the post-edit hook `fastlsp hook --file <path>` and returns the status of the check.
 ///
-/// Guarantees:
-/// - Queries the warm daemon for diagnostics on `<path>`.
-/// - Outputs **0 bytes** to stdout and stderr and exits with code `0` when the
-///   file has zero errors (or is an unsupported non-code file / unavailable server).
-/// - Outputs a compact `[fastlsp]` error block to stdout only when real errors exist.
-/// - Stays silent but logs a warning when the server was still indexing, because then the
-///   absence of errors is not a verdict on the file.
-pub async fn execute_hook(file: &Path) -> Result<()> {
+/// Always prints a line starting with `[fastlsp]` that states whether the file was checked,
+/// followed by its errors. A hook that says nothing cannot be told from one that did not work.
+pub async fn execute_hook(file: &Path) -> Result<CheckStatus> {
     let logger = FileLogger::new(default_log_dir());
-
-    if !file.is_file() {
-        logger.info(
-            "hook",
-            &format!("skipping non-existent path: {}", file.display()),
-        );
-        return Ok(());
-    }
-
-    if Language::from_path(file).is_err() {
-        // Non-code file (e.g. markdown, JSON, TOML): exit cleanly with 0 bytes.
-        return Ok(());
-    }
-
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = match execute_check(&backend, Some(file)).await {
-        Ok(s) => s,
+        Ok(summary) => summary,
         Err(err) => {
             logger.warn(
                 "hook",
                 &format!("check failed for {}: {err}", file.display()),
             );
-            return Ok(());
+            failed_check(Some(file), &err)
         }
     };
 
-    if summary.indexing {
-        logger.warn("hook", &format!("{}: {INDEXING_WARNING}", file.display()));
-    }
-
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let target_uri = path_to_uri(&canonical).ok();
     let cwd = std::env::current_dir().ok();
-
-    let block =
-        format_hook_error_block(&summary, target_uri.as_deref(), &canonical, cwd.as_deref());
-    let output_bytes = block.as_ref().map_or(0, |b| b.len() as u64);
-    record_for_client(
-        "hook",
-        Some(&canonical),
-        started.elapsed(),
-        output_bytes,
-        &detect_client(None, "Unknown"),
-    );
-
-    if let Some(block) = block {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(block.as_bytes())?;
-        stdout.flush()?;
+    let report = format_hook_report(&summary, &canonical, cwd.as_deref());
+    if summary.status != CheckStatus::Unavailable {
+        record_for_client(
+            "hook",
+            Some(&canonical),
+            started.elapsed(),
+            report.len() as u64,
+            &detect_client(None, "Unknown"),
+        );
     }
 
-    Ok(())
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(report.as_bytes())?;
+    stdout.flush()?;
+    Ok(summary.status)
 }
 
-/// Formats a compact `[fastlsp]` error block when real `Error`-severity diagnostics
-/// exist for the target file. Returns `None` (0 output bytes) when there are zero errors.
-pub fn format_hook_error_block(
-    summary: &DiagnosticsSummary,
-    target_uri: Option<&str>,
-    target_path: &Path,
-    cwd: Option<&Path>,
-) -> Option<String> {
+/// Formats the status of the check of `file`, followed by the errors that were found.
+pub fn format_hook_report(summary: &DiagnosticsSummary, file: &Path, cwd: Option<&Path>) -> String {
     let errors: Vec<_> = summary
         .diagnostics
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
-        .filter(|d| target_uri.is_none_or(|uri| d.uri == uri))
         .collect();
-
-    if errors.is_empty() {
-        return None;
+    let display = format_path_display(file, cwd);
+    let more = if summary.truncated_count > 0 && errors.len() == summary.diagnostics.len() {
+        "at least "
+    } else {
+        ""
+    };
+    let found = match errors.len() {
+        0 if summary.is_complete() => format!("no errors in {display}"),
+        0 if summary.status == CheckStatus::Unavailable => format!("{display} was not checked"),
+        0 => format!("no verdict on {display}"),
+        1 => format!("{more}1 error in {display}"),
+        count => format!("{more}{count} errors in {display}"),
+    };
+    let mut out = format!("[fastlsp] {}: {found}", summary.status.label());
+    // Everything but `unavailable` covers the file, and nothing covers more than that.
+    if summary.status != CheckStatus::Unavailable {
+        out.push_str(" (only this file)");
     }
-
-    let display = format_path_display(target_path, cwd);
-    let noun = if errors.len() == 1 { "error" } else { "errors" };
-    let mut out = String::new();
-    out.push_str(&format!(
-        "[fastlsp] {} {noun} in {display}:\n",
-        errors.len()
-    ));
+    if let Some(reason) = short_reason(summary) {
+        out.push_str(": ");
+        out.push_str(&reason);
+    }
+    out.push('\n');
     for err in errors {
         let line = err.range.start.line + 1;
         let col = err.range.start.character + 1;
         let msg = err.message.replace(['\r', '\n'], " ");
         out.push_str(&format!("  L{line}:{col} {msg}\n"));
     }
-    Some(out)
+    if let Some(elsewhere) = describe_errors_elsewhere(summary, cwd) {
+        out.push_str(&format!("  {elsewhere}\n"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -118,78 +96,86 @@ mod tests {
     use super::*;
     use crate::lsp::diagnostics::DiagnosticItem;
     use crate::lsp::encoding::{Position, Range};
+    use crate::lsp::verdict::Verdict;
 
-    #[test]
-    fn clean_or_warning_only_summary_produces_zero_bytes() {
-        let summary = DiagnosticsSummary {
-            diagnostics: vec![DiagnosticItem {
-                uri: "file:///repo/src/lib.rs".to_string(),
-                range: Range {
-                    start: Position {
-                        line: 2,
-                        character: 0,
-                    },
-                    end: Position {
-                        line: 2,
-                        character: 5,
-                    },
-                },
-                severity: DiagnosticSeverity::Warning,
-                code: None,
-                source: Some("rustc".to_string()),
-                message: "unused variable".to_string(),
-            }],
-            total_count: 1,
-            truncated_count: 0,
-            overflow_notice: None,
-            indexing: false,
-            skipped_files: 0,
-        };
-
-        let out = format_hook_error_block(
-            &summary,
-            Some("file:///repo/src/lib.rs"),
-            Path::new("/repo/src/lib.rs"),
-            Some(Path::new("/repo")),
-        );
-        assert!(out.is_none());
+    fn item(severity: DiagnosticSeverity, message: &str) -> DiagnosticItem {
+        let position = |character| Position { line: 9, character };
+        DiagnosticItem {
+            uri: "file:///repo/src/lib.rs".to_string(),
+            range: Range {
+                start: position(4),
+                end: position(12),
+            },
+            severity,
+            code: Some("E0308".to_string()),
+            source: Some("rustc".to_string()),
+            message: message.to_string(),
+        }
     }
 
-    #[test]
-    fn error_summary_produces_compact_fastlsp_block() {
-        let summary = DiagnosticsSummary {
-            diagnostics: vec![DiagnosticItem {
-                uri: "file:///repo/src/lib.rs".to_string(),
-                range: Range {
-                    start: Position {
-                        line: 9,
-                        character: 4,
-                    },
-                    end: Position {
-                        line: 9,
-                        character: 12,
-                    },
-                },
-                severity: DiagnosticSeverity::Error,
-                code: Some("E0308".to_string()),
-                source: Some("rustc".to_string()),
-                message: "mismatched types".to_string(),
-            }],
-            total_count: 1,
-            truncated_count: 0,
-            overflow_notice: None,
-            indexing: false,
-            skipped_files: 0,
+    fn report(verdict: Verdict, diagnostics: Vec<DiagnosticItem>) -> String {
+        let mut summary = DiagnosticsSummary {
+            total_count: diagnostics.len(),
+            diagnostics,
+            ..DiagnosticsSummary::default()
         };
-
-        let out = format_hook_error_block(
+        summary.set_verdict(verdict);
+        format_hook_report(
             &summary,
-            Some("file:///repo/src/lib.rs"),
             Path::new("/repo/src/lib.rs"),
             Some(Path::new("/repo")),
         )
-        .unwrap();
-        assert!(out.starts_with("[fastlsp] 1 error in src/lib.rs:\n"));
-        assert!(out.contains("L10:5 mismatched types"));
+    }
+
+    #[test]
+    fn every_status_is_stated_and_only_complete_says_no_errors() {
+        assert_eq!(
+            report(
+                Verdict::complete(),
+                vec![item(DiagnosticSeverity::Warning, "unused variable")]
+            ),
+            "[fastlsp] complete: no errors in src/lib.rs (only this file)\n"
+        );
+        assert_eq!(
+            report(Verdict::partial("still loading"), Vec::new()),
+            "[fastlsp] partial: no verdict on src/lib.rs (only this file): still loading\n"
+        );
+        assert_eq!(
+            report(Verdict::stale("old report"), Vec::new()),
+            "[fastlsp] stale: no verdict on src/lib.rs (only this file): old report\n"
+        );
+        assert_eq!(
+            report(Verdict::unavailable("no server"), Vec::new()),
+            "[fastlsp] unavailable: src/lib.rs was not checked: no server\n"
+        );
+    }
+
+    #[test]
+    fn errors_are_listed_whatever_the_status() {
+        let errors = || vec![item(DiagnosticSeverity::Error, "mismatched\ntypes")];
+        assert_eq!(
+            report(Verdict::complete(), errors()),
+            "[fastlsp] complete: 1 error in src/lib.rs (only this file)\n  L10:5 mismatched types\n"
+        );
+        assert_eq!(
+            report(Verdict::partial("still running"), errors()),
+            "[fastlsp] partial: 1 error in src/lib.rs (only this file): still running\n  L10:5 mismatched types\n"
+        );
+    }
+
+    #[test]
+    fn errors_in_other_files_are_mentioned() {
+        let mut summary = DiagnosticsSummary {
+            errors_elsewhere: 1,
+            first_error_elsewhere: Some(item(DiagnosticSeverity::Error, "wrong argument")),
+            ..DiagnosticsSummary::default()
+        };
+        summary.set_verdict(Verdict::partial("callers are broken"));
+        let text = format_hook_report(&summary, Path::new("/repo/src/a.rs"), None);
+        assert!(
+            text.contains("1 error in other files, first [error]"),
+            "{text}"
+        );
+        assert!(text.contains("wrong argument"), "{text}");
     }
 }

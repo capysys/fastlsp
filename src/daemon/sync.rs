@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::root::Language;
+use crate::daemon::root::{is_source_in_output, Language};
 use crate::error::{FastLspError, Result};
+use crate::lsp::encoding::Position;
 use crate::lsp::uri::path_to_uri;
 
 /// Default maximum number of documents kept open in one language server.
@@ -30,6 +32,32 @@ pub fn read_source_text(path: &Path) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| FastLspError::NotText(path.to_path_buf()))
 }
 
+/// Identifies the content of a file.
+///
+/// The time of modification does not: some file systems only know full seconds, and tools restore
+/// it. Together with an edit that keeps the size, a change would go unnoticed for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentId {
+    hash: u64,
+    size: usize,
+}
+
+impl ContentId {
+    pub fn of(text: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            hash: hasher.finish(),
+            size: text.len(),
+        }
+    }
+
+    /// Returns `None` if there is no source text at `path`.
+    pub fn of_file(path: &Path) -> Option<Self> {
+        read_source_text(path).ok().map(|text| Self::of(&text))
+    }
+}
+
 /// LSP `FileChangeType` numeric codes for `workspace/didChangeWatchedFiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -47,11 +75,12 @@ pub struct WatchedFileEvent {
     pub change_type: FileChangeType,
 }
 
-/// Snapshot of a tracked document's on-disk metadata and LSP document version.
+/// Snapshot of a tracked document's content and LSP document version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileSnapshot {
-    pub mtime: SystemTime,
-    pub size: u64,
+    pub content: ContentId,
+    /// Where that content ends.
+    pub end: Position,
     pub version: i32,
     /// Diagnostics store revision observed just before this version was sent.
     pub push_baseline: u64,
@@ -71,6 +100,8 @@ pub enum SyncAction {
     Change {
         uri: String,
         version: i32,
+        /// Where the content ends that `text` replaces.
+        replaced_end: Position,
         text: String,
     },
     Unchanged {
@@ -79,18 +110,17 @@ pub enum SyncAction {
     },
 }
 
-/// A computed `SyncAction` plus the disk metadata to record once it has been sent.
+/// A computed `SyncAction` plus what to record once it has been sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSync {
     pub action: SyncAction,
     path: PathBuf,
-    mtime: SystemTime,
-    size: u64,
+    content: ContentId,
+    end: Position,
 }
 
 impl PendingSync {
-    /// Returns the file content read for this sync, or `None` when the document was
-    /// unchanged and nothing had to be read.
+    /// Returns the file content if it was sent, or `None` when the document was unchanged.
     pub fn into_text(self) -> Option<String> {
         match self.action {
             SyncAction::Open { text, .. } | SyncAction::Change { text, .. } => Some(text),
@@ -102,12 +132,14 @@ impl PendingSync {
 #[derive(Debug)]
 struct TrackedDocument {
     snapshot: FileSnapshot,
+    /// Value of the change counter when this version was sent.
+    seen_changes: u64,
     /// Value of the use counter when the document was last requested.
     last_used: u64,
 }
 
-/// Tracks open documents via disk `mtime` and file `size` diffing so the daemon
-/// emits `textDocument/didOpen` or `textDocument/didChange` only when needed.
+/// Tracks the content of open documents so the daemon emits `textDocument/didOpen` or
+/// `textDocument/didChange` only when needed.
 ///
 /// `diff_file` never changes the tracked state. Callers send the returned action and
 /// then `commit` it, so content the server never received is not recorded as synced.
@@ -119,6 +151,12 @@ pub struct DocumentSyncState {
     documents: HashMap<PathBuf, TrackedDocument>,
     max_open: usize,
     uses: u64,
+    /// Number of times the server was told about changes of other files.
+    changes: u64,
+    /// How many of these may affect diagnostics.
+    edits: u64,
+    /// Changed files that are not open and that `tsserver` has not read again yet.
+    unread: BTreeSet<PathBuf>,
 }
 
 impl Default for DocumentSyncState {
@@ -137,42 +175,51 @@ impl DocumentSyncState {
             documents: HashMap::new(),
             max_open: max_open.max(1),
             uses: 0,
+            changes: 0,
+            edits: 0,
+            unread: BTreeSet::new(),
         }
     }
 
     /// Computes whether `path` needs `didOpen`, `didChange`, or is already synced.
     ///
-    /// The file is read at most once: its content travels in the returned action.
+    /// The file is read once: new content travels in the returned action.
     pub fn diff_file(&self, path: &Path, language: Language) -> Result<PendingSync> {
         let path = fs::canonicalize(path)?;
-        let meta = fs::metadata(&path)?;
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let size = meta.len();
+        let text = read_source_text(&path)?;
+        let content = ContentId::of(&text);
+        let end = Position::end_of(&text);
         let uri = path_to_uri(&path)?;
 
-        let action = match self.documents.get(&path).map(|doc| doc.snapshot) {
-            Some(prev) if prev.mtime == mtime && prev.size == size => SyncAction::Unchanged {
+        let tracked = self.documents.get(&path);
+        // These servers only report on a new version of a document for certain. Without one,
+        // there is no telling their old report from one that takes other files into account.
+        let outdated = matches!(language, Language::Python | Language::Go)
+            && tracked.is_some_and(|doc| doc.seen_changes != self.changes);
+        let action = match tracked.map(|doc| doc.snapshot) {
+            Some(prev) if prev.content == content && !outdated => SyncAction::Unchanged {
                 uri,
                 version: prev.version,
             },
             Some(prev) => SyncAction::Change {
                 uri,
                 version: prev.version.saturating_add(1),
-                text: read_source_text(&path)?,
+                replaced_end: prev.end,
+                text,
             },
             None => SyncAction::Open {
                 uri,
                 language_id: language.lsp_language_id(&path).to_string(),
                 version: 1,
-                text: read_source_text(&path)?,
+                text,
             },
         };
 
         Ok(PendingSync {
             action,
             path,
-            mtime,
-            size,
+            content,
+            end,
         })
     }
 
@@ -191,18 +238,85 @@ impl DocumentSyncState {
             }
         };
         let snapshot = FileSnapshot {
-            mtime: pending.mtime,
-            size: pending.size,
+            content: pending.content,
+            end: pending.end,
             version,
             push_baseline,
             sent_at: Instant::now(),
         };
         let document = TrackedDocument {
             snapshot,
+            seen_changes: self.changes,
             last_used: self.uses,
         };
         self.documents.insert(pending.path.clone(), document);
         snapshot
+    }
+
+    /// Records that the server was told about a change of a file other than the requested one.
+    pub fn note_change(&mut self) {
+        self.changes += 1;
+    }
+
+    /// Like [`Self::note_change`] for a change that may affect the diagnostics of any file.
+    pub fn note_edit(&mut self) {
+        self.note_change();
+        self.edits += 1;
+    }
+
+    /// Number of calls of [`Self::note_edit`].
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    /// Remembers that the server has to read the file at `path` again.
+    pub fn note_unread(&mut self, path: PathBuf) {
+        self.unread.insert(path);
+    }
+
+    /// Returns true if the server may work with old content of files that are not open.
+    pub fn has_unread(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
+    /// Returns the files for the server to read again. Open documents are left out, because their
+    /// content is sent.
+    pub fn unread_files(&mut self) -> Vec<PathBuf> {
+        let documents = &self.documents;
+        self.unread.retain(|path| !documents.contains_key(path));
+        self.unread.iter().cloned().collect()
+    }
+
+    /// Records that the server has read the file at `path`.
+    pub fn note_read(&mut self, path: &Path) {
+        self.unread.remove(path);
+    }
+
+    /// Returns the open documents other than `requested` with the content the server has.
+    pub fn other_documents(&self, requested: &Path) -> Vec<(PathBuf, ContentId)> {
+        self.documents
+            .iter()
+            .filter(|(path, _)| *path != requested)
+            .map(|(path, doc)| (path.clone(), doc.snapshot.content))
+            .collect()
+    }
+
+    /// Returns true if the server has the content of the file at `path` as an open document.
+    pub fn is_synced(&self, path: &Path) -> bool {
+        self.documents
+            .get(path)
+            .is_some_and(|doc| ContentId::of_file(path) == Some(doc.snapshot.content))
+    }
+
+    /// Returns true if nothing was sent for the document at `path` since `snapshot`, and its file
+    /// still has that content.
+    pub fn is_current(&self, path: &Path, snapshot: &FileSnapshot) -> bool {
+        // Another request may have synced a later edit, which this one knows nothing about.
+        let is_latest = self
+            .documents
+            .get(path)
+            .is_some_and(|doc| doc.snapshot == *snapshot);
+        is_latest && self.is_synced(path)
     }
 
     /// Returns the least recently used documents to close so that `pending` can be sent
@@ -248,6 +362,15 @@ impl DocumentSyncState {
     fn tracked_count(&self) -> usize {
         self.documents.len()
     }
+}
+
+/// Returns the files that no longer have the given content. Reads all of them.
+pub fn changed_files(files: Vec<(PathBuf, ContentId)>) -> Vec<PathBuf> {
+    files
+        .into_iter()
+        .filter(|(path, content)| ContentId::of_file(path) != Some(*content))
+        .map(|(path, _)| path)
+        .collect()
 }
 
 /// Bounded set of changed paths, keeping one net change per path.
@@ -324,6 +447,7 @@ impl WorkspaceWatcher {
     fn with_capacity(root: &Path, capacity: usize) -> Result<Self> {
         let pending = Arc::new(Mutex::new(PendingChanges::new(capacity)));
         let sink = Arc::clone(&pending);
+        let watched_root = root.to_path_buf();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -333,7 +457,7 @@ impl WorkspaceWatcher {
             };
             let mut pending = lock(&sink);
             for path in event.paths {
-                if !should_ignore_watched_path(&path) {
+                if !should_ignore_watched_path(&watched_root, &path) {
                     pending.record(path, change_type);
                 }
             }
@@ -365,6 +489,17 @@ impl WorkspaceWatcher {
             .collect()
     }
 
+    /// Returns the source and configuration files that changed since the last call of
+    /// [`Self::drain_pending`]. Other files, such as logs, do not affect any diagnostics.
+    pub fn relevant_changes(&self, language: Language) -> Vec<PathBuf> {
+        lock(&self.pending)
+            .by_path
+            .keys()
+            .filter(|path| is_relevant(path, language))
+            .cloned()
+            .collect()
+    }
+
     /// Returns true once more paths changed than can be remembered. The language server
     /// can then no longer be told what changed and has to load the workspace again.
     pub fn overflowed(&self) -> bool {
@@ -386,7 +521,30 @@ fn map_event_kind(kind: &EventKind) -> Option<FileChangeType> {
     }
 }
 
-fn should_ignore_watched_path(path: &Path) -> bool {
+/// Returns true for the configuration files of TypeScript and JavaScript projects.
+pub fn is_tsserver_config(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| {
+        name.ends_with(".json") && (name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+    })
+}
+
+/// Returns true if a change of the file may affect the diagnostics of a server for `language`.
+pub fn is_relevant(path: &Path, language: Language) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if language == Language::Rust {
+        // Every compiler run writes JSON files to the target directory, wherever that is.
+        return matches!(extension, Some("rs" | "toml"));
+    }
+    Language::from_path(path).is_ok()
+        || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))
+}
+
+/// Returns true for files that tools generate or that belong to dependencies.
+///
+/// Only looks at the part of `path` below `root`: the workspace itself may well be in a directory
+/// called `build`.
+fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
     const IGNORED_DIRS: &[&str] = &[
         ".git",
         "node_modules",
@@ -394,15 +552,18 @@ fn should_ignore_watched_path(path: &Path) -> bool {
         ".venv",
         "venv",
         "__pycache__",
-        "dist",
-        "build",
         ".next",
     ];
-    path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| IGNORED_DIRS.contains(&s))
-    })
+    /// Contain generated files in most projects, but modules in some.
+    const OUTPUT_DIRS: &[&str] = &["dist", "build"];
+
+    let has_dir = |names: &[&str]| {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        relative
+            .components()
+            .any(|c| c.as_os_str().to_str().is_some_and(|s| names.contains(&s)))
+    };
+    has_dir(IGNORED_DIRS) || (has_dir(OUTPUT_DIRS) && !is_source_in_output(path))
 }
 
 #[cfg(test)]
@@ -430,6 +591,25 @@ mod tests {
         }
         let err = read_source_text(&tmp.path().join("gone.py")).unwrap_err();
         assert!(matches!(err, FastLspError::FileNotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn only_files_that_are_not_open_have_to_be_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (open, closed) = (root.join("open.ts"), root.join("closed.ts"));
+        fs::write(&open, "").unwrap();
+        let mut state = DocumentSyncState::new();
+        let pending = state.diff_file(&open, Language::TypeScript).unwrap();
+        state.commit(&pending, 0);
+
+        state.note_unread(open);
+        state.note_unread(closed.clone());
+        state.note_unread(closed.clone());
+        assert_eq!(state.unread_files(), std::slice::from_ref(&closed));
+        assert!(state.has_unread());
+        state.note_read(&closed);
+        assert!(!state.has_unread());
     }
 
     #[test]
@@ -580,6 +760,134 @@ mod tests {
         let retried = sync.diff_file(&file, Language::Rust).unwrap();
         assert!(matches!(lost.action, SyncAction::Change { version: 2, .. }));
         assert_eq!(lost, retried);
+    }
+
+    #[test]
+    fn only_directories_below_the_workspace_are_ignored() {
+        let ignored = |root: &str, path: &str| {
+            should_ignore_watched_path(Path::new(root), &Path::new(root).join(path))
+        };
+        for root in ["/home/me/app", "/home/me/build/app", "/target/dist/app"] {
+            for path in [
+                "src/lib.rs",
+                "Cargo.toml",
+                "build.rs",
+                "build/gen.rs",
+                "src/build/steps.ts",
+                "packages/dist/view.tsx",
+            ] {
+                assert!(!ignored(root, path), "{root}/{path}");
+            }
+            for path in [
+                "target/debug/x.rs",
+                ".git/HEAD",
+                "dist/x.js",
+                "build/x.d.ts",
+            ] {
+                assert!(ignored(root, path), "{root}/{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn changes_of_other_files_outdate_reports_and_open_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (root.join("a.py"), root.join("b.py"));
+        let mut sync = DocumentSyncState::new();
+        for file in [&a, &b] {
+            fs::write(file, "x = 1\n").unwrap();
+            let open = sync.diff_file(file, Language::Python).unwrap();
+            sync.commit(&open, 0);
+        }
+        let outdated =
+            |sync: &DocumentSyncState, except: &Path| changed_files(sync.other_documents(except));
+        assert!(outdated(&sync, &a).is_empty());
+        assert!(sync.is_synced(&b));
+
+        fs::write(&b, "x = 'changed'\n").unwrap();
+        assert_eq!(outdated(&sync, &a), std::slice::from_ref(&b));
+        assert!(outdated(&sync, &b).is_empty());
+        assert!(!sync.is_synced(&b));
+
+        // The file itself is the same, but the report on it may not be.
+        sync.note_change();
+        let again = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(
+            again.action,
+            SyncAction::Change { version: 2, .. }
+        ));
+        let other = sync.diff_file(&a, Language::TypeScript).unwrap();
+        assert!(matches!(other.action, SyncAction::Unchanged { .. }));
+        sync.commit(&again, 0);
+        let settled = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(settled.action, SyncAction::Unchanged { .. }));
+    }
+
+    #[test]
+    fn edits_that_keep_size_and_time_are_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (root.join("a.ts"), root.join("b.ts"));
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let write = |path: &Path, text: &str| {
+            fs::write(path, text).unwrap();
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let mut sync = DocumentSyncState::new();
+        let mut opened = Vec::new();
+        for file in [&a, &b] {
+            write(file, "let x = 1;\n");
+            let open = sync.diff_file(file, Language::TypeScript).unwrap();
+            opened.push(sync.commit(&open, 0));
+        }
+        let before = fs::metadata(&a).unwrap();
+        write(&a, "let x = y;\n");
+        let after = fs::metadata(&a).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+
+        assert!(!sync.is_current(&a, &opened[0]));
+        assert!(sync.is_current(&b, &opened[1]));
+        assert_eq!(
+            changed_files(sync.other_documents(&b)),
+            std::slice::from_ref(&a)
+        );
+        let change = sync.diff_file(&a, Language::TypeScript).unwrap();
+        let end = Position {
+            line: 1,
+            character: 0,
+        };
+        assert!(matches!(
+            change.action,
+            SyncAction::Change { version: 2, replaced_end, .. } if replaced_end == end
+        ));
+
+        // Once another request has sent the edit, the file is in sync, but not for the first one.
+        let sent = sync.commit(&change, 0);
+        assert!(sync.is_synced(&a));
+        assert!(sync.is_current(&a, &sent));
+        assert!(!sync.is_current(&a, &opened[0]));
+
+        // Writing the same content again is no change.
+        fs::write(&a, "let x = y;\n").unwrap();
+        let same = sync.diff_file(&a, Language::TypeScript).unwrap();
+        assert!(matches!(same.action, SyncAction::Unchanged { .. }));
+    }
+
+    #[test]
+    fn output_of_compiler_runs_is_no_relevant_change() {
+        let relevant = |path: &str, language| is_relevant(Path::new(path), language);
+        for path in ["out/debug/.fingerprint/a/lib-a.json", "app.log", "x.py"] {
+            assert!(!relevant(path, Language::Rust), "{path}");
+        }
+        assert!(relevant("src/lib.rs", Language::Rust));
+        assert!(relevant("Cargo.toml", Language::Rust));
+        assert!(relevant("tsconfig.json", Language::TypeScript));
+        assert!(is_tsserver_config(Path::new("web/tsconfig.base.json")));
+        assert!(!is_tsserver_config(Path::new("web/package.json")));
+        assert!(!relevant("app.log", Language::TypeScript));
     }
 
     #[test]

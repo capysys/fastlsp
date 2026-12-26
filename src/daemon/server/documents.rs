@@ -16,11 +16,13 @@ use crate::error::{FastLspError, Result};
 pub(super) struct SyncedDocument {
     /// Keeps the session from being evicted while the document is being queried.
     pub(super) session: SessionLease,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) uri: String,
     /// Content read while syncing, or `None` when the document was already up to date.
     text: Option<String>,
     pub(super) snapshot: FileSnapshot,
+    /// Value of the edit counter after syncing.
+    pub(super) edits: u64,
 }
 
 impl SyncedDocument {
@@ -63,10 +65,12 @@ impl DaemonState {
         let client = &session.client;
 
         let mut documents = session.documents.lock().await;
-        client
-            .did_change_watched_files(&session.take_watched_events())
-            .await?;
+        session.send_watched_events(&mut documents).await?;
+        session.reload_unread_files(&mut documents).await?;
         session.close_deleted(&mut documents).await?;
+        session
+            .update_other_documents(&mut documents, &canonical_file)
+            .await?;
 
         // The session may cover several languages, so go by the file itself.
         let language = Language::from_path(&canonical_file)?;
@@ -85,8 +89,15 @@ impl DaemonState {
                 client.did_open(uri, language_id, *version, text).await?;
                 uri.clone()
             }
-            SyncAction::Change { uri, version, text } => {
-                client.did_change(uri, *version, text).await?;
+            SyncAction::Change {
+                uri,
+                version,
+                replaced_end,
+                text,
+            } => {
+                client
+                    .did_change(uri, *version, *replaced_end, text)
+                    .await?;
                 uri.clone()
             }
             SyncAction::Unchanged { uri, .. } => uri.clone(),
@@ -98,6 +109,7 @@ impl DaemonState {
             // Opening a document needs none: those servers run it once on startup anyway.
             client.did_save(uri, text).await?;
         }
+        let edits = documents.edits();
         drop(documents);
 
         Ok(SyncedDocument {
@@ -106,6 +118,7 @@ impl DaemonState {
             uri,
             text: pending.into_text(),
             snapshot,
+            edits,
         })
     }
 

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::daemon::root::is_path_within_root;
 use crate::lsp::encoding::{Position, Range};
 use crate::lsp::uri::uri_to_path;
+use crate::lsp::verdict::{CheckScope, CheckStatus, Verdict};
 
 /// Hard output cap to prevent diagnostic floods from bloating agent context.
 pub const MAX_DIAGNOSTICS_CAP: usize = 20;
@@ -124,14 +125,70 @@ pub struct DiagnosticsSummary {
     pub total_count: usize,
     pub truncated_count: usize,
     pub overflow_notice: Option<String>,
-    /// True when the server was still indexing or had not reported on the current document
-    /// yet, so an empty `diagnostics` list does not mean the file is clean.
+    /// Whether the result covers its scope. An empty `diagnostics` list only means that there
+    /// are no problems if this is [`CheckStatus::Complete`].
+    #[serde(default)]
+    pub status: CheckStatus,
+    /// Why `status` is not [`CheckStatus::Complete`].
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The files the result is about.
+    #[serde(default)]
+    pub scope: Option<CheckScope>,
+    /// Compiler errors in files outside the scope.
+    #[serde(default)]
+    pub errors_elsewhere: usize,
+    /// The first of `errors_elsewhere`.
+    #[serde(default)]
+    pub first_error_elsewhere: Option<DiagnosticItem>,
+    /// True unless `status` is [`CheckStatus::Complete`]. Clients before 0.7.2 only know this.
     #[serde(default)]
     pub indexing: bool,
     /// Source files left out because they are not UTF-8 text. Set by the client, which selects
     /// the files.
     #[serde(default)]
     pub skipped_files: usize,
+}
+
+impl DiagnosticsSummary {
+    pub fn set_verdict(&mut self, verdict: Verdict) {
+        self.status = verdict.status;
+        self.reason = verdict.reason;
+        self.indexing = verdict.status != CheckStatus::Complete;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.status == CheckStatus::Complete
+    }
+
+    pub fn has_errors(&self) -> bool {
+        // Errors come first, so none of them can hide behind the cap.
+        self.diagnostics
+            .first()
+            .is_some_and(|item| item.severity == DiagnosticSeverity::Error)
+    }
+}
+
+/// Which files a query is about.
+#[derive(Debug, Clone, Copy)]
+pub enum QueryTarget<'a> {
+    File(&'a str),
+    /// All files below a directory, which may contain more than the project of the server.
+    Directory(&'a Path),
+    /// All files of the workspace, leaving out others such as standard library sources.
+    Workspace,
+}
+
+impl QueryTarget<'_> {
+    fn includes(self, uri: &str, entry: &UriDiagnosticsEntry) -> bool {
+        match self {
+            Self::File(target) => target == uri,
+            Self::Directory(dir) => {
+                uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, dir))
+            }
+            Self::Workspace => !entry.external,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -359,24 +416,49 @@ impl DiagnosticsStore {
         }
     }
 
+    /// Returns true when a pulled diagnostic for `uri` has the given `code`.
+    pub fn has_pulled_code(&self, uri: &str, code: &str) -> bool {
+        self.by_uri.get(uri).is_some_and(|entry| {
+            let mut codes = entry.pull_items.iter().filter_map(|d| d.code.as_deref());
+            codes.any(|known| known == code)
+        })
+    }
+
+    /// Returns true when a diagnostic starting with `message` was pushed for any file.
+    pub fn has_pushed_message(&self, message: &str) -> bool {
+        self.by_uri
+            .values()
+            .flat_map(|entry| &entry.push_items)
+            .any(|item| item.message.starts_with(message))
+    }
+
+    /// Returns the pushed errors in files that `target` leaves out, sorted by location.
+    /// Includes dependencies outside the workspace, whose errors stop a compiler as well.
+    pub fn errors_outside(&self, target: QueryTarget<'_>) -> Vec<&DiagnosticItem> {
+        let mut errors: Vec<_> = self
+            .by_uri
+            .iter()
+            .filter(|(uri, entry)| !target.includes(uri, entry))
+            .flat_map(|(_, entry)| &entry.push_items)
+            .filter(|item| item.severity == DiagnosticSeverity::Error)
+            .collect();
+        errors.sort_by(|a, b| (&a.uri, a.range, &a.message).cmp(&(&b.uri, b.range, &b.message)));
+        errors.dedup();
+        errors
+    }
+
     /// Returns prioritized diagnostics capped at `limit` (default `MAX_DIAGNOSTICS_CAP`).
-    ///
-    /// `Some(uri)` reports that file only. `None` reports the whole workspace, leaving
-    /// out files outside the workspace root (e.g. standard library sources).
     ///
     /// Priority order:
     /// 1. Severity: `Error` > `Warning` > `Information` > `Hint`.
     /// 2. URI, range, message, code, source (for complete determinism).
-    pub fn query(&self, target_uri: Option<&str>, limit: usize) -> DiagnosticsSummary {
+    pub fn query(&self, target: QueryTarget<'_>, limit: usize) -> DiagnosticsSummary {
         let mut seen = HashSet::new();
         let mut all: Vec<&DiagnosticItem> = self
             .by_uri
             .iter()
-            .filter(|(uri, entry)| match target_uri {
-                Some(target) => target == uri.as_str(),
-                None => !entry.external,
-            })
-            .flat_map(|(_, entry)| entry.items(target_uri.is_some()))
+            .filter(|(uri, entry)| target.includes(uri, entry))
+            .flat_map(|(_, entry)| entry.items(matches!(target, QueryTarget::File(_))))
             .filter(|item| {
                 // Servers may name their source differently on both channels.
                 seen.insert((
@@ -415,8 +497,8 @@ impl DiagnosticsStore {
             total_count,
             truncated_count,
             overflow_notice,
-            indexing: false,
-            skipped_files: 0,
+            indexing: true,
+            ..DiagnosticsSummary::default()
         }
     }
 
@@ -498,7 +580,7 @@ mod tests {
         }
         store.update_push("file:///a.rs".to_string(), None, items);
 
-        let summary = store.query(Some("file:///a.rs"), MAX_DIAGNOSTICS_CAP);
+        let summary = store.query(QueryTarget::File("file:///a.rs"), MAX_DIAGNOSTICS_CAP);
         assert_eq!(summary.total_count, 35);
         assert_eq!(summary.diagnostics.len(), 20);
         assert_eq!(summary.truncated_count, 15);
@@ -534,7 +616,7 @@ mod tests {
             ],
         );
 
-        let summary = store.query(Some("file:///edited.rs"), MAX_DIAGNOSTICS_CAP);
+        let summary = store.query(QueryTarget::File("file:///edited.rs"), MAX_DIAGNOSTICS_CAP);
         assert_eq!(messages(&summary), vec!["err", "warn", "info", "hint"]);
         assert_eq!(summary.total_count, 4);
     }
@@ -557,12 +639,12 @@ mod tests {
         }
 
         assert_eq!(
-            messages(&store.query(None, MAX_DIAGNOSTICS_CAP)),
+            messages(&store.query(QueryTarget::Workspace, MAX_DIAGNOSTICS_CAP)),
             vec![inside]
         );
         // An explicitly requested file is reported wherever it lives.
         assert_eq!(
-            messages(&store.query(Some(outside), MAX_DIAGNOSTICS_CAP)),
+            messages(&store.query(QueryTarget::File(outside), MAX_DIAGNOSTICS_CAP)),
             vec![outside]
         );
     }
@@ -607,7 +689,9 @@ mod tests {
         assert_eq!(store.external_count, MAX_EXTERNAL_FILES);
         assert_eq!(stored(false).count(), MAX_EXTERNAL_FILES * 2);
         assert_eq!(
-            store.query(None, MAX_DIAGNOSTICS_CAP).total_count,
+            store
+                .query(QueryTarget::Workspace, MAX_DIAGNOSTICS_CAP)
+                .total_count,
             MAX_EXTERNAL_FILES * 2
         );
     }
@@ -623,20 +707,20 @@ mod tests {
         store.update_push(URI.to_string(), None, vec![shared.clone(), pushed]);
         store.update_pull(URI.to_string(), None, Some(Vec::new()));
         assert_eq!(
-            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            messages(&store.query(QueryTarget::File(URI), MAX_DIAGNOSTICS_CAP)),
             vec!["shared", "borrow of moved value"]
         );
 
         store.update_pull(URI.to_string(), None, Some(vec![shared, pulled]));
         assert_eq!(
-            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            messages(&store.query(QueryTarget::File(URI), MAX_DIAGNOSTICS_CAP)),
             vec!["shared", "borrow of moved value", "syntax error"]
         );
 
         // An empty push clears pushed items only.
         store.update_push(URI.to_string(), None, Vec::new());
         assert_eq!(
-            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            messages(&store.query(QueryTarget::File(URI), MAX_DIAGNOSTICS_CAP)),
             vec!["shared", "syntax error"]
         );
     }
@@ -654,20 +738,20 @@ mod tests {
         // Pushed before the latest edit, which fixed it.
         store.update_push(URI.to_string(), None, vec![error("outdated")]);
         store.update_complete(URI.to_string(), Vec::new());
-        assert_eq!(query(&store, Some(URI)), "");
-        assert_eq!(query(&store, None), "");
+        assert_eq!(query(&store, QueryTarget::File(URI)), "");
+        assert_eq!(query(&store, QueryTarget::Workspace), "");
 
         // A push may be partial, so whoever has just pulled does not look at it. For other
         // files it is the latest news.
         store.update_complete(URI.to_string(), vec![error("pulled")]);
         store.update_push(URI.to_string(), None, Vec::new());
-        assert_eq!(query(&store, Some(URI)), "pulled");
-        assert_eq!(query(&store, None), "");
+        assert_eq!(query(&store, QueryTarget::File(URI)), "pulled");
+        assert_eq!(query(&store, QueryTarget::Workspace), "");
 
         // Without a new report, only pushed diagnostics are left.
         store.update_push(URI.to_string(), None, vec![error("pushed")]);
         store.discard_pull(URI);
-        assert_eq!(query(&store, Some(URI)), "pushed");
+        assert_eq!(query(&store, QueryTarget::File(URI)), "pushed");
     }
 
     #[test]
@@ -736,7 +820,7 @@ mod tests {
 
         store.update_pull("file:///x.ts".to_string(), Some("r2".to_string()), None);
         assert_eq!(store.previous_result_id("file:///x.ts"), Some("r2"));
-        let summary = store.query(Some("file:///x.ts"), MAX_DIAGNOSTICS_CAP);
+        let summary = store.query(QueryTarget::File("file:///x.ts"), MAX_DIAGNOSTICS_CAP);
         assert_eq!(summary.total_count, 1);
 
         // Invalidation asks for a full report but keeps showing the old one until then.

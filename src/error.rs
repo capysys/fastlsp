@@ -150,6 +150,10 @@ pub enum DaemonError {
     #[error("daemon unavailable: another fastlsp daemon is already serving {}", .0.display())]
     AlreadyRunning(PathBuf),
 
+    // The path comes last because `check` and `hook` cut off long reasons.
+    #[error("daemon unavailable: set XDG_RUNTIME_DIR to a shorter directory, the socket path is too long for this system: {}", .0.display())]
+    SocketPathTooLong(PathBuf),
+
     #[error("daemon unavailable: named pipe '{0}' remained busy")]
     PipeBusy(String),
 }

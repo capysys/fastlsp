@@ -3,61 +3,56 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-/// Serializes integration tests that interact with the user-scoped background
-/// daemon and guarantees the daemon is stopped cleanly on Drop so no orphan
-/// process remains in CI runners.
-static DAEMON_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-struct DaemonTestGuard {
-    _lock: MutexGuard<'static, ()>,
+/// A daemon of its own for one test, stopped at the end. The one of the user, and what it has
+/// cached, is left alone.
+struct IsolatedDaemon {
+    home: TempDir,
 }
 
-impl DaemonTestGuard {
-    fn acquire() -> Self {
-        let lock = DAEMON_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self { _lock: lock }
+impl IsolatedDaemon {
+    fn new() -> Self {
+        Self {
+            home: TempDir::new().expect("create home"),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let home = self.home.path();
+        // The IPC endpoint is derived from the user name on Windows and from the runtime
+        // directory on Unix.
+        let user = format!("fastlsp-{}", home.display());
+        let mut command = Command::new(fastlsp_bin());
+        command
+            .env("USERNAME", &user)
+            .env("USER", &user)
+            .env("FASTLSP_STATS_PATH", home.join("stats.json"))
+            .stdin(Stdio::null());
+        // Where `rust-analyzer` finds the toolchain once the home directory is another one.
+        if let Some(real_home) = std::env::var_os("HOME") {
+            for (name, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                if std::env::var_os(name).is_none() {
+                    command.env(name, Path::new(&real_home).join(dir));
+                }
+            }
+        }
+        for name in ["HOME", "XDG_RUNTIME_DIR", "LOCALAPPDATA", "APPDATA"] {
+            command.env(name, home);
+        }
+        for name in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
+            command.env_remove(name);
+        }
+        command
     }
 }
 
-impl Drop for DaemonTestGuard {
+impl Drop for IsolatedDaemon {
     fn drop(&mut self) {
-        let _ = Command::new(fastlsp_bin())
-            .args(["daemon", "--stop"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        // Wait briefly for the daemon process to finish cleanup so neither subsequent
-        // tests nor CI runner teardown encounter a still-exiting daemon process.
-        for _ in 0..20 {
-            let Ok(out) = Command::new(fastlsp_bin())
-                .args(["daemon", "--status", "--json"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            else {
-                break;
-            };
-            let still_running = serde_json::from_slice::<Value>(&out.stdout)
-                .ok()
-                .and_then(|v| v.get("running").and_then(Value::as_bool))
-                .unwrap_or(false);
-            if !still_running {
-                // Allow a brief grace period for child LSP teardown and OS process exit.
-                std::thread::sleep(Duration::from_millis(150));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let _ = self.command().arg("stop").output();
     }
 }
 
@@ -270,38 +265,6 @@ fn mcp_stderr_unconsumed_pipe_never_deadlocks() {
 }
 
 #[test]
-fn hook_clean_file_emits_zero_bytes_and_exits_zero() {
-    let _daemon_guard = DaemonTestGuard::acquire();
-    let tmp = TempDir::new().expect("create temp dir");
-    let stats_path = tmp.path().join("stats.json");
-    let clean_rs = tmp.path().join("clean.rs");
-    fs::write(&clean_rs, "pub fn answer() -> u32 {\n    42\n}\n").expect("write clean file");
-
-    let output = Command::new(fastlsp_bin())
-        .env("FASTLSP_STATS_PATH", &stats_path)
-        .args(["hook", "--file"])
-        .arg(&clean_rs)
-        .output()
-        .expect("run fastlsp hook");
-
-    assert!(
-        output.status.success(),
-        "fastlsp hook failed with {:?}",
-        output.status
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "expected 0 stdout bytes, got: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "expected 0 stderr bytes, got: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
 fn install_lossless_toml_json_backup_rules_and_uninstall_round_trip() {
     let tmp = TempDir::new().expect("create temp home");
     let home = tmp.path();
@@ -491,7 +454,7 @@ approval = \"auto\"
 
 #[test]
 fn live_rust_analyzer_end_to_end_when_available() {
-    let _daemon_guard = DaemonTestGuard::acquire();
+    let daemon = IsolatedDaemon::new();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let servers = fastlsp::daemon::registry::detect_installed_servers(Some(manifest_dir));
     let ra_path = servers
@@ -512,7 +475,8 @@ fn live_rust_analyzer_end_to_end_when_available() {
     }
 
     // 1. `fastlsp doctor --json`
-    let doctor = Command::new(fastlsp_bin())
+    let doctor = daemon
+        .command()
         .args(["doctor", "--json"])
         .current_dir(manifest_dir)
         .output()
@@ -530,12 +494,9 @@ fn live_rust_analyzer_end_to_end_when_available() {
         .any(|s| s["preset_id"] == "rust-analyzer" && s["installed"] == true);
     assert!(ra_installed, "expected rust-analyzer to be detected");
 
-    let stats_tmp = TempDir::new().expect("create temp stats dir");
-    let stats_path = stats_tmp.path().join("stats.json");
-
     // 2. `fastlsp outline src/lib.rs`
-    let outline = Command::new(fastlsp_bin())
-        .env("FASTLSP_STATS_PATH", &stats_path)
+    let outline = daemon
+        .command()
         .args(["outline", "src/lib.rs"])
         .current_dir(manifest_dir)
         .output()
@@ -551,48 +512,55 @@ fn live_rust_analyzer_end_to_end_when_available() {
         "expected outline of src/lib.rs to include crate constants, got:\n{outline_text}"
     );
 
-    // 3. `fastlsp check src/lib.rs`
-    let check = Command::new(fastlsp_bin())
-        .env("FASTLSP_STATS_PATH", &stats_path)
-        .args(["check", "src/lib.rs"])
-        .current_dir(manifest_dir)
-        .output()
-        .expect("run fastlsp check");
-    assert!(
-        check.status.success(),
-        "check failed: {}",
-        String::from_utf8_lossy(&check.stderr)
-    );
+    // 3. `fastlsp check src/lib.rs`. The first compiler run may take longer than one call waits.
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let mut checks = 0;
+    let check = loop {
+        checks += 1;
+        let check = daemon
+            .command()
+            .args(["check", "src/lib.rs"])
+            .current_dir(manifest_dir)
+            .output()
+            .expect("run fastlsp check");
+        if check.status.code() != Some(3) || Instant::now() > deadline {
+            break check;
+        }
+        assert!(String::from_utf8_lossy(&check.stdout).contains("[status: partial"));
+    };
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let text = String::from_utf8_lossy(&check.stdout);
+    assert!(text.contains("[status: complete | scope: file "), "{text}");
 
-    // 4. `fastlsp hook --file src/lib.rs` on a clean tracked file must emit 0 bytes.
-    let hook = Command::new(fastlsp_bin())
-        .env("FASTLSP_STATS_PATH", &stats_path)
+    // 4. `fastlsp hook --file src/lib.rs` says that it has checked the file.
+    let hook = daemon
+        .command()
         .args(["hook", "--file", "src/lib.rs"])
         .current_dir(manifest_dir)
         .output()
         .expect("run fastlsp hook");
-    assert!(hook.status.success());
+    assert_eq!(hook.status.code(), Some(0), "{hook:?}");
+    let text = String::from_utf8_lossy(&hook.stdout);
     assert!(
-        hook.stdout.is_empty(),
-        "expected 0 stdout bytes from clean hook, got: {}",
-        String::from_utf8_lossy(&hook.stdout)
+        text.starts_with("[fastlsp] complete: no errors in "),
+        "{text}"
     );
-    assert!(hook.stderr.is_empty());
+    assert!(hook.stderr.is_empty(), "{hook:?}");
 
     // 5. Verify isolated stats ledger recorded outline + check + hook without double-counting.
-    let stats_out = Command::new(fastlsp_bin())
-        .env("FASTLSP_STATS_PATH", &stats_path)
+    let stats_out = daemon
+        .command()
         .args(["stats", "--json"])
         .output()
         .expect("run fastlsp stats --json");
     assert!(stats_out.status.success());
     let stats_json: Value =
         serde_json::from_slice(&stats_out.stdout).expect("valid fastlsp stats --json");
-    assert_eq!(stats_json["total_calls"], 3);
+    assert_eq!(stats_json["total_calls"], checks + 2);
     assert_eq!(stats_json["by_tool"]["outline"]["calls"], 1);
-    assert_eq!(stats_json["by_tool"]["check"]["calls"], 1);
+    assert_eq!(stats_json["by_tool"]["check"]["calls"], checks);
     assert_eq!(stats_json["by_tool"]["hook"]["calls"], 1);
-    assert_eq!(stats_json["by_language"]["rust"]["calls"], 3);
+    assert_eq!(stats_json["by_language"]["rust"]["calls"], checks + 2);
 }
 
 struct ChildKillGuard(Child);

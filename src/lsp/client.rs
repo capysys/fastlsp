@@ -19,6 +19,7 @@ use crate::daemon::root::Language;
 use crate::daemon::sync::FileChangeType;
 use crate::error::{FastLspError, Result};
 use crate::ipc::processes::ProcessTree;
+use crate::lsp::compiler::{CompilerLog, SharedCompilerState, LOG_ENV, RUST_ANALYZER};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
 use crate::lsp::encoding::Position;
 use crate::lsp::readiness::{
@@ -75,9 +76,12 @@ const TSSERVER_DIAGNOSTIC_REQUESTS: [&str; 3] = [
     "suggestionDiagnosticsSync",
 ];
 
+/// Part of every log line of `rust-analyzer` about compiler runs.
+const COMPILER_LOG_TARGET: &str = "flycheck";
+
 /// Request that no server implements. Servers have to reject requests starting with `$/` that
 /// they do not know, which makes it a cheap way to find out that they got this far.
-const BARRIER_REQUEST: &str = "$/fastlsp/barrier";
+pub(crate) const BARRIER_REQUEST: &str = "$/fastlsp/barrier";
 
 /// Server request announcing that all pulled diagnostics are outdated.
 const DIAGNOSTIC_REFRESH_METHOD: &str = "workspace/diagnostic/refresh";
@@ -155,8 +159,12 @@ pub fn default_initialization_options(language: Language) -> Value {
         }),
         Language::Rust => json!({
             "files": {
-                "excludeDirs": [".git", "node_modules", "target", ".venv", "dist", "build"]
+                // Compiler errors in excluded files are dropped, so leave out directories that
+                // may contain modules, such as `build`.
+                "excludeDirs": [".git", "node_modules", "target", ".venv"]
             },
+            // Runs are requested when needed. Others would only cancel those.
+            "checkOnSave": false,
             "cargo": {
                 "buildScripts": { "enable": true }
             }
@@ -166,9 +174,7 @@ pub fn default_initialization_options(language: Language) -> Value {
                 "-.git",
                 "-node_modules",
                 "-target",
-                "-.venv",
-                "-dist",
-                "-build"
+                "-.venv"
             ]
         }),
     }
@@ -350,6 +356,8 @@ pub struct ServerCapabilities {
     pub diagnostic_provider: bool,
     /// The server passes requests on to `tsserver`, see [`TSSERVER_REQUEST_COMMAND`].
     pub tsserver_requests: bool,
+    /// The server is `rust-analyzer`, which runs the compiler on request.
+    pub runs_compiler: bool,
     pub text_document_sync: TextDocumentSync,
 }
 
@@ -362,6 +370,7 @@ impl ServerCapabilities {
             tsserver_requests: caps["executeCommandProvider"]["commands"]
                 .as_array()
                 .is_some_and(|commands| commands.iter().any(|c| c == TSSERVER_REQUEST_COMMAND)),
+            runs_compiler: result["serverInfo"]["name"] == RUST_ANALYZER,
             text_document_sync: parse_text_document_sync(&caps["textDocumentSync"]),
         }
     }
@@ -403,6 +412,7 @@ struct Connection {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
     diagnostics: Arc<Mutex<DiagnosticsStore>>,
     progress: Mutex<ProgressTracker>,
+    compiler_log: Mutex<CompilerLog>,
     /// Number of `workspace/diagnostic/refresh` requests received.
     diagnostic_refreshes: AtomicU64,
     /// Bumped on every diagnostics push or refresh, progress change, and on process death.
@@ -521,6 +531,7 @@ pub struct LspClient {
     retry_policy: RetryPolicy,
     logger: FileLogger,
     language: Language,
+    compiler: SharedCompilerState,
 }
 
 impl LspClient {
@@ -541,6 +552,9 @@ impl LspClient {
         let mut cmd = Command::new(&program);
         if let Some(path) = &server.path_env {
             cmd.env("PATH", path);
+        }
+        if language == Language::Rust {
+            cmd.env(LOG_ENV.0, LOG_ENV.1);
         }
         cmd.args(&args)
             .current_dir(workspace_root)
@@ -576,6 +590,7 @@ impl LspClient {
             progress: Mutex::new(ProgressTracker::new(ReadinessSignal::for_preset(
                 server.known_preset_id(),
             ))),
+            compiler_log: Mutex::new(CompilerLog::default()),
             diagnostic_refreshes: AtomicU64::new(0),
             activity: watch::Sender::new(0),
             logger: logger.clone(),
@@ -586,6 +601,7 @@ impl LspClient {
 
         // Dedicated async stderr drain task -> writes exclusively to FileLogger (never stdout).
         let stderr_logger = logger.clone();
+        let stderr_connection = (language == Language::Rust).then(|| Arc::clone(&connection));
         let preset_tag = server.preset_id.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -596,6 +612,15 @@ impl LspClient {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let msg = line.trim();
+                        if msg.contains(COMPILER_LOG_TARGET) || msg.contains(BARRIER_REQUEST) {
+                            if let Some(connection) = &stderr_connection {
+                                if let Ok(mut log) = connection.compiler_log.lock() {
+                                    log.on_line(msg);
+                                }
+                                connection.signal_activity();
+                                continue;
+                            }
+                        }
                         if !msg.is_empty() {
                             stderr_logger.info(&format!("lsp:{preset_tag}:stderr"), msg);
                         }
@@ -649,6 +674,7 @@ impl LspClient {
             retry_policy: RetryPolicy::default(),
             logger,
             language,
+            compiler: SharedCompilerState::default(),
         };
 
         let init_result = client
@@ -696,6 +722,24 @@ impl LspClient {
             .unwrap_or_default()
     }
 
+    pub(crate) fn compiler_state(&self) -> &SharedCompilerState {
+        &self.compiler
+    }
+
+    pub(crate) fn with_compiler_log<T>(&self, read: impl FnOnce(&CompilerLog) -> T) -> Option<T> {
+        self.connection
+            .compiler_log
+            .lock()
+            .ok()
+            .map(|log| read(&log))
+    }
+
+    pub(crate) fn forget_compiler_runs(&self) {
+        if let Ok(mut progress) = self.connection.progress.lock() {
+            progress.forget_compiler_runs();
+        }
+    }
+
     /// Capabilities announced in the `initialize` response.
     pub fn capabilities(&self) -> &ServerCapabilities {
         &self.capabilities
@@ -732,10 +776,17 @@ impl LspClient {
     /// Waits until the server has handled everything it did before now, so that all of its
     /// messages about that have arrived. Returns false if it takes longer than `limit`.
     pub async fn wait_for_barrier(&self, limit: Duration) -> Result<bool> {
-        let reply = self.send_request_once(BARRIER_REQUEST, Value::Null, limit);
+        Ok(self.wait_for_numbered_barrier(limit).await?.is_some())
+    }
+
+    /// Like [`Self::wait_for_barrier`], but returns the id of the request, or `None` if it takes
+    /// longer than `limit`. Servers that log unknown requests mention it.
+    pub(crate) async fn wait_for_numbered_barrier(&self, limit: Duration) -> Result<Option<u64>> {
+        let id = self.next_request_id();
+        let reply = self.send_request_as(id, BARRIER_REQUEST, Value::Null, limit);
         match reply.await {
-            Ok(_) | Err(FastLspError::LspRpc { .. }) => Ok(true),
-            Err(FastLspError::Timeout(_)) => Ok(false),
+            Ok(_) | Err(FastLspError::LspRpc { .. }) => Ok(Some(id)),
+            Err(FastLspError::Timeout(_)) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -847,13 +898,27 @@ impl LspClient {
         }
     }
 
+    fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn send_request_once(
         &self,
         method: &str,
         params: Value,
         limit: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_request_as(self.next_request_id(), method, params, limit)
+            .await
+    }
+
+    async fn send_request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
         let rx = self.connection.register(id)?;
         let message = json!({
             "jsonrpc": "2.0",
@@ -913,7 +978,25 @@ impl LspClient {
         .await
     }
 
-    pub async fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<()> {
+    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`.
+    pub async fn did_change(
+        &self,
+        uri: &str,
+        version: i32,
+        replaced_end: Position,
+        text: &str,
+    ) -> Result<()> {
+        let mut change = json!({ "text": text });
+        // Without a range, `vtsls` 0.3.0 only replaces as many lines as the new text has. The rest
+        // of a longer old text stays, and may define what the new one is missing.
+        if self.capabilities.tsserver_requests
+            && self.capabilities.text_document_sync.change == DocumentChangeSync::Incremental
+        {
+            change["range"] = json!({
+                "start": { "line": 0, "character": 0 },
+                "end": replaced_end
+            });
+        }
         self.notify(
             "textDocument/didChange",
             json!({
@@ -921,9 +1004,7 @@ impl LspClient {
                     "uri": uri,
                     "version": version
                 },
-                "contentChanges": [{
-                    "text": text
-                }]
+                "contentChanges": [change]
             }),
         )
         .await
@@ -933,7 +1014,8 @@ impl LspClient {
     /// for save notifications. Some only run their full analysis at this point.
     pub async fn did_save(&self, uri: &str, text: &str) -> Result<()> {
         let sync = self.capabilities.text_document_sync;
-        if !sync.save {
+        // Saving may start a run for one package that cancels a requested one.
+        if !sync.save || self.capabilities.runs_compiler {
             return Ok(());
         }
         let mut params = json!({ "textDocument": { "uri": uri } });
@@ -1072,6 +1154,105 @@ impl LspClient {
         }
         self.lock_diagnostics()?.update_complete(canonical, items);
         Ok(())
+    }
+
+    /// Makes `tsserver` read the file at `uri` from disk again, which must not be an open document.
+    /// Does nothing if the file is not part of a loaded project.
+    pub async fn reload_file(&self, uri: &str) -> Result<()> {
+        let file = uri_to_path(uri)?.to_string_lossy().replace('\\', "/");
+        self.request(
+            "workspace/executeCommand",
+            json!({
+                "command": TSSERVER_REQUEST_COMMAND,
+                "arguments": ["reload", { "file": file }]
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Returns why `tsserver` does not check `uri` like the compiler would, if it knows.
+    ///
+    /// It goes on with default options where `tsc` reports an invalid configuration, so errors
+    /// that need for example `strict` go missing without notice.
+    pub(crate) async fn tsserver_project_problem(&self, uri: &str) -> Result<Option<String>> {
+        let file = uri_to_path(uri)?.to_string_lossy().replace('\\', "/");
+        let ask = |request: &'static str, arguments: Value| {
+            self.request(
+                "workspace/executeCommand",
+                json!({
+                    "command": TSSERVER_REQUEST_COMMAND,
+                    "arguments": [request, arguments]
+                }),
+            )
+        };
+        let project = ask(
+            "projectInfo",
+            json!({ "file": file, "needFileNameList": false }),
+        )
+        .await?;
+        let project = &project["body"];
+        if project["languageServiceDisabled"] == true {
+            return Ok(Some(
+                "the project is too large for tsserver, which only checks syntax".to_string(),
+            ));
+        }
+        // Files outside of every project have made-up names of projects.
+        let Some(config) = project["configFileName"]
+            .as_str()
+            .filter(|name| Path::new(name).is_file())
+        else {
+            return Ok(None);
+        };
+        // Problems are only listed for the exact file asked about, so configurations that this one
+        // extends have to be asked about by name. The list of files ends with them.
+        let mut configs = vec![config.to_string()];
+        let path = config.to_string();
+        let extends = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+            .await
+            .is_ok_and(|text| text.is_ok_and(|text| text.contains("extends")));
+        if extends {
+            let files = ask(
+                "projectInfo",
+                json!({ "file": file, "needFileNameList": true }),
+            )
+            .await?;
+            let files = files["body"]["fileNames"].as_array();
+            configs.extend(
+                files
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .skip_while(|name| *name != config)
+                    .skip(1)
+                    .map(str::to_string),
+            );
+        }
+        for name in &configs {
+            let short = name.rsplit('/').next().unwrap_or(name);
+            // tsserver keeps this one to itself, because it belongs to no file.
+            if !Path::new(name).is_file() {
+                return Ok(Some(format!("cannot read {short}, which tsconfig extends")));
+            }
+            let problems = ask(
+                "semanticDiagnosticsSync",
+                json!({ "file": name, "projectFileName": config }),
+            )
+            .await?;
+            let first = problems["body"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|problem| problem["category"] == "error");
+            if let Some(problem) = first {
+                let text = problem["text"].as_str().unwrap_or("invalid configuration");
+                return Ok(Some(match problem["code"].as_u64() {
+                    Some(code) => format!("{short}: (TS{code}) {text}"),
+                    None => format!("{short}: {text}"),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn hover(&self, uri: &str, pos: Position) -> Result<Value> {
@@ -1285,7 +1466,7 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
                 let ended_loading = connection
                     .progress
                     .lock()
-                    .is_ok_and(|mut tracker| tracker.on_log_message(m));
+                    .is_ok_and(|mut tracker| tracker.on_log_message(params["type"] == 1, m));
                 if ended_loading {
                     connection.signal_activity();
                 }

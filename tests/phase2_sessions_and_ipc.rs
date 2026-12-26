@@ -318,7 +318,7 @@ fn requests_on_one_connection_are_answered_as_they_finish() {
     let workspace = Workspace::new("slow-symbols");
     let file = workspace.write("main.ts", "export const a = 1;\n");
     let cli = Cli::new(&workspace);
-    assert!(cli.run(&["check", "main.ts"]).status.success());
+    cli.expect_partial_check("main.ts");
     let endpoint = cli.status()["status"]["ipc_endpoint"]
         .as_str()
         .expect("endpoint")

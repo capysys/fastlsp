@@ -1,6 +1,6 @@
 ---
 name: fastlsp
-description: Get compiler-accurate diagnostics, references, type signatures and file outlines from a warm language server with the fastlsp CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust or Go code to check for errors, before renaming or changing the signature of a symbol to see what it affects, and before reading a large source file.
+description: Get diagnostics, references, type signatures and file outlines from a warm language server with the fastlsp CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust or Go code to check for errors, before renaming or changing the signature of a symbol to see what it affects, and before reading a large source file.
 license: MIT
 compatibility: Requires the fastlsp binary and an installed language server for the project's language (vtsls, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
 metadata:
@@ -27,22 +27,31 @@ Keep using text search for strings, comments, configuration files and other lang
 
 ## Rules that prevent wrong conclusions
 
-1. **Read the output of `check`, not its exit code.** The command exits with 0 when it completed, even if it found errors.
-2. **Exit code 3 means incomplete.** The server is still loading the project. The output then ends with the warning below, and JSON contains `"indexing": true`. Wait a moment and repeat the call. Do not treat the result as "no errors" or "no references".
+1. **Read the output of `check`, not only its exit code.** The command exits with 0 when it completed, even if it found errors.
+2. **Only `status: complete` without errors means clean**, and only for the scope it names. `scope: file a.ts only` says nothing about the files that use `a.ts`.
+
+   | Status | What to do |
+   | --- | --- |
+   | `complete` | Fix the listed errors, if any |
+   | `partial` | Read the reason. Repeat the call if something is still loading or running, otherwise fix the cause or run the project's own checker. |
+   | `stale` | Repeat the call |
+   | `unavailable` | Nothing was checked. Run `fastlsp doctor` or the project's own checker. |
+
+3. **Exit code 3 means incomplete.** Do not treat the result as "no errors" or "no references". `impact`, `context` and `outline` end with this warning while the server is loading the project, and JSON contains `"indexing": true`:
 
    ```text
    [warning: language server still indexing — results may be incomplete; retry in a moment]
    ```
 
-3. **Work inside the project.** Relative paths start at the working directory, and files outside the enclosing repository are rejected.
-4. **Save first.** fastlsp reads files from disk.
+4. **Work inside the project.** Relative paths start at the working directory, and files outside the enclosing repository are rejected.
+5. **Save first.** fastlsp reads files from disk.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Complete result, even if it is empty or lists errors |
-| 1 | Error, such as an unknown symbol or a missing language server |
+| 1 | Error, such as an unknown symbol or a missing language server. A check is `unavailable`. |
 | 2 | Invalid arguments |
-| 3 | Incomplete result, the language server is still indexing |
+| 3 | Incomplete result: a `partial` or `stale` check, or a language server that is still indexing |
 
 ## check
 
@@ -53,24 +62,26 @@ Reports up to 20 diagnostics, errors first. `PATH` is a file or a directory and 
 ```text
 $ fastlsp check src/lib.rs
 [error] src/lib.rs:6:5 (E0308) expected String, found u32
+[status: complete | scope: file src/lib.rs only]
 
 $ fastlsp check src/lsp/encoding.rs
 No diagnostics.
+[status: complete | scope: file src/lsp/encoding.rs only]
 ```
 
-With `--json`, the result has the fields `diagnostics`, `total_count`, `truncated_count`, `overflow_notice`, `indexing` and `skipped_files`. Each diagnostic has `uri`, `range`, `severity` (`error`, `warning`, `information` or `hint`), `code`, `source` and `message`. Lines and columns in `range` start at 0. Those in text output start at 1.
+With `--json`, the result has the fields `diagnostics`, `total_count`, `truncated_count`, `overflow_notice`, `status`, `reason`, `scope`, `errors_elsewhere`, `first_error_elsewhere`, `indexing` and `skipped_files`. Each diagnostic has `uri`, `range`, `severity` (`error`, `warning`, `information` or `hint`), `code`, `source` and `message`. Lines and columns in `range` start at 0. Those in text output start at 1.
 
-Files that are not UTF-8 text cannot be checked. For a directory, a line such as `[note: skipped 2 non-UTF-8/binary files]` counts them.
+A directory is checked file by file. If some could not be checked, the status is `partial` and names the reason. For Rust, every check waits for the compiler, and a line such as `[note: 2 errors in other files, first [error] ...]` points to errors outside the scope.
 
-For automatic checks after an edit, `fastlsp hook --file <FILE>` prints nothing unless the file has errors:
+For automatic checks after an edit, `fastlsp hook --file <FILE>` prints its status and the errors of the file:
 
 ```text
 $ fastlsp hook --file src/lib.rs
-[fastlsp] 1 error in src/lib.rs:
+[fastlsp] complete: 1 error in src/lib.rs (only this file)
   L6:5 expected String, found u32
 ```
 
-It also stays silent while the server is indexing or if there is none, so silence does not prove that the file is clean.
+It never stays silent. Without a line that starts with `[fastlsp] complete: no errors`, the file is not known to be clean. The exit codes are those of `check`.
 
 ## impact
 
@@ -178,4 +189,4 @@ Language Servers:
 | `context` | `file`, `symbol` | `line_hint` |
 | `outline` | `file` | |
 
-Results are the same text as on the command line. MCP has no exit codes, so look for the indexing warning at the end. Failed calls have `isError: true` and a text that starts with `error:`. Arguments of the wrong type are rejected with the JSON-RPC error `-32602`. Calls can run at the same time, and their results arrive in the order in which they finish.
+Results are the same text as on the command line. MCP has no exit codes, so read the status line of `check` and look for the indexing warning of the other tools. Failed calls have `isError: true` and a text that contains `error:`. Arguments of the wrong type are rejected with the JSON-RPC error `-32602`. Calls can run at the same time, and their results arrive in the order in which they finish.

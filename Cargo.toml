@@ -6,7 +6,7 @@ rust-version = "1.85"
 license = "MIT"
 authors = ["Arthur S. Santos"]
 repository = "https://github.com/capysys/fastlsp"
-description = "Persistent, sub-50ms polyglot LSP daemon and MCP server for coding agents."
+description = "Persistent polyglot LSP daemon and MCP server for coding agents."
 keywords = ["lsp", "mcp", "daemon", "language-server", "cli"]
 categories = ["development-tools", "command-line-utilities"]
 readme = "README.md"
@@ -87,6 +87,10 @@ harness = false
 
 [[test]]
 name = "phase3_readiness_and_discovery"
+harness = false
+
+[[test]]
+name = "phase4_check_status"
 harness = false
 
 [lints.rust]

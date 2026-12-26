@@ -61,10 +61,12 @@ impl DaemonConnection {
     async fn open_or_start(auto_start: bool) -> Result<Self> {
         match Self::open().await {
             Ok(connection) => return Ok(connection),
-            // Starting another daemon cannot help in either case.
-            Err(err @ (FastLspError::SandboxFallback(_) | FastLspError::ClientOutdated { .. })) => {
-                return Err(err)
-            }
+            // Starting another daemon cannot help in any of these cases.
+            Err(
+                err @ (FastLspError::SandboxFallback(_)
+                | FastLspError::ClientOutdated { .. }
+                | FastLspError::Daemon(DaemonError::SocketPathTooLong(_))),
+            ) => return Err(err),
             Err(err) if !auto_start => return Err(err),
             // Wait briefly for the outdated daemon to finish graceful shutdown.
             Err(FastLspError::VersionSkew { .. }) => sleep(Duration::from_millis(200)).await,

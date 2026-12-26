@@ -11,8 +11,11 @@ use tokio::time::timeout;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
+use crate::lsp::verdict::CheckStatus;
 use crate::stats::{detect_client, record_for_client};
-use crate::tools::check::{execute_check_on, format_check_text, resolve_check_target};
+use crate::tools::check::{
+    execute_check_on, failed_check, format_check_text, resolve_check_target,
+};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::impact::{execute_impact, format_impact_text, ImpactOptions};
 use crate::tools::outline::{execute_outline, format_outline_text};
@@ -54,7 +57,7 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "check",
-                "description": "Type-accurate diagnostics in milliseconds from a warm language server. Run after every edit instead of cargo check, tsc, pyright or go vet.",
+                "description": "Diagnostics of a file or directory from its language server. The last line states the status: only complete covers the stated scope; for partial, stale or unavailable, retry or run the compiler.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -455,18 +458,11 @@ impl ToolCall {
         }
     }
 
-    /// Runs the tool. Returns its report and the file to attribute the call to.
-    async fn run(self, backend: &ToolBackend) -> Result<(String, PathBuf)> {
-        match self {
-            Self::Check { path } => {
-                // Searches directories, which must not hold up other requests.
-                let target = spawn_blocking(move || resolve_check_target(path.as_deref()))
-                    .await
-                    .map_err(std::io::Error::from)??;
-                let summary = execute_check_on(backend, &target).await?;
-                let cwd = std::env::current_dir().ok();
-                Ok((format_check_text(&summary, cwd.as_deref()), target.file))
-            }
+    /// Runs the tool. Returns its report and the file to attribute the call to, unless there is
+    /// nothing to report.
+    async fn run(self, backend: &ToolBackend) -> Result<(String, Option<PathBuf>)> {
+        let (text, file) = match self {
+            Self::Check { path } => return Self::run_check(path, backend).await,
             Self::Impact {
                 file,
                 symbol,
@@ -474,7 +470,7 @@ impl ToolCall {
                 options,
             } => {
                 let summary = execute_impact(backend, &file, &symbol, line_hint, &options).await?;
-                Ok((format_impact_text(&summary), file))
+                (format_impact_text(&summary), file)
             }
             Self::Context {
                 file,
@@ -482,13 +478,41 @@ impl ToolCall {
                 line_hint,
             } => {
                 let summary = execute_context(backend, &file, &symbol, line_hint).await?;
-                Ok((format_context_text(&summary), file))
+                (format_context_text(&summary), file)
             }
             Self::Outline { file } => {
                 let summary = execute_outline(backend, &file).await?;
-                Ok((format_outline_text(&summary), file))
+                (format_outline_text(&summary), file)
             }
-        }
+        };
+        Ok((text, Some(file)))
+    }
+
+    /// Runs `check`. Failures have a status like every other result.
+    async fn run_check(
+        path: Option<PathBuf>,
+        backend: &ToolBackend,
+    ) -> Result<(String, Option<PathBuf>)> {
+        let requested = path.clone();
+        let checked = async {
+            // Searches directories, which must not hold up other requests.
+            let target = spawn_blocking(move || resolve_check_target(path.as_deref()))
+                .await
+                .map_err(std::io::Error::from)??;
+            let summary = execute_check_on(backend, &target).await?;
+            Ok((summary, target.representative().to_path_buf()))
+        };
+        let cwd = std::env::current_dir().ok();
+        Ok(match checked.await {
+            Ok((summary, file)) => {
+                let file = (summary.status != CheckStatus::Unavailable).then_some(file);
+                (format_check_text(&summary, cwd.as_deref()), file)
+            }
+            Err(err) => {
+                let summary = failed_check(requested.as_deref(), &err);
+                (format_check_text(&summary, cwd.as_deref()), None)
+            }
+        })
     }
 }
 
@@ -502,7 +526,7 @@ async fn run_tool_call(
     let name = call.name();
     let started = Instant::now();
     let (text, is_error) = match call.run(backend).await {
-        Ok((text, file)) => {
+        Ok((text, Some(file))) => {
             record_for_client(
                 name,
                 Some(&file),
@@ -511,6 +535,10 @@ async fn run_tool_call(
                 &detect_client(Some(client), "Unknown"),
             );
             (text, false)
+        }
+        Ok((text, None)) => {
+            logger.warn("mcp:tool", &format!("tool '{name}' failed: {text}"));
+            (text, true)
         }
         Err(err) => {
             logger.warn("mcp:tool", &format!("tool '{name}' failed: {err}"));

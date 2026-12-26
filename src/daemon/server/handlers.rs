@@ -1,9 +1,10 @@
 //! RPC dispatch and the handlers behind each daemon method.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,21 +12,30 @@ use serde_json::{json, Value};
 use super::documents::SyncedDocument;
 use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
+use super::session::{run_blocking, WorkspaceSession};
 use super::{lock, DaemonState};
-use crate::daemon::root::Language;
+use crate::daemon::root::{is_path_within_root, Language};
+use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
     ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
 };
 use crate::lsp::client::LspClient;
-use crate::lsp::diagnostics::MAX_DIAGNOSTICS_CAP;
+use crate::lsp::diagnostics::{DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP};
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
 use crate::lsp::readiness::{LoadedAnswer, QueryScope};
 use crate::lsp::settle::DiagnosticsTarget;
-use crate::lsp::uri::display_path;
+use crate::lsp::uri::{display_path, uri_to_path};
+use crate::lsp::verdict::Verdict;
 
 /// Time granted to a server to list the symbols of a document before its text is searched.
 const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
+
+/// Time for the file watcher to notice changes made just before a request.
+const WATCHER_DELAY: Duration = Duration::from_millis(20);
+
+/// Checks repeated because files changed in the meantime.
+const MAX_CHECK_ATTEMPTS: usize = 3;
 
 /// Active workspace snapshot reported by `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,31 +136,62 @@ impl DaemonState {
             .get("workspace_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let SyncedDocument {
-            session,
-            uri,
-            snapshot,
-            ..
-        } = self.sync_requested_file(req).await?;
-        let client = &session.client;
+        let directory = optional_path_param(&req.params, "directory");
+        // The operating system reports a change a moment after it was made.
+        tokio::time::sleep(WATCHER_DELAY).await;
 
-        let target = DiagnosticsTarget {
-            uri: &uri,
-            version: snapshot.version,
-            push_baseline: snapshot.push_baseline,
-            sent_at: snapshot.sent_at,
-            workspace_wide,
-        };
-        let wait = self.config.wait_limits.for_diagnostics(client.language());
-        let indexing = client.settle_diagnostics(&target, &wait).await?;
+        let started = Instant::now();
+        let mut attempt = 0;
+        let mut known_changes = HashMap::new();
+        loop {
+            attempt += 1;
+            let document = self.sync_requested_file(req).await?;
+            // Only now, because the file may have been edited until it was read.
+            let synced_at = Instant::now();
+            let SyncedDocument {
+                session,
+                uri,
+                snapshot,
+                ..
+            } = &document;
+            let client = &session.client;
+            session.wait_for_config_reload().await;
 
-        let target_uri = (!workspace_wide).then_some(uri.as_str());
-        let mut summary = client
-            .lock_diagnostics()?
-            .query(target_uri, MAX_DIAGNOSTICS_CAP);
-        summary.indexing = indexing;
+            let target = DiagnosticsTarget {
+                uri,
+                version: snapshot.version,
+                push_baseline: snapshot.push_baseline,
+                sent_at: snapshot.sent_at,
+                synced_at,
+                workspace_wide,
+            };
+            let wait = self.config.wait_limits.for_diagnostics(client.language());
+            let settled = client.settle_diagnostics(&target, &wait).await?;
+            let query = match &directory {
+                Some(directory) => QueryTarget::Directory(directory),
+                None if workspace_wide => QueryTarget::Workspace,
+                None => QueryTarget::File(uri),
+            };
+            let mut summary = summarize(client, query, settled.verdict.clone())?;
 
-        Ok(serde_json::to_value(summary)?)
+            if summary.is_complete() {
+                // Looks for edits after reading the diagnostics, so that none in between is missed.
+                let changed =
+                    has_changed(&document, &mut known_changes).await || !settled.is_current(client);
+                if changed && attempt < MAX_CHECK_ATTEMPTS && started.elapsed() < wait.cold_start {
+                    continue;
+                }
+                if changed {
+                    summary.set_verdict(Verdict::stale("files kept changing during the check"));
+                } else if client.language() != Language::Rust && !session.watches_files() {
+                    // The Rust compiler reads all files itself, others may work with old ones.
+                    summary.set_verdict(Verdict::stale(
+                        "changes of other files go unnoticed because they cannot be watched",
+                    ));
+                }
+            }
+            return Ok(serde_json::to_value(summary)?);
+        }
     }
 
     async fn rpc_impact(&self, req: &IpcRequest) -> Result<Value> {
@@ -246,6 +287,91 @@ impl DaemonState {
             req.client_path.as_deref(),
         )
         .await
+    }
+}
+
+/// Returns true if the document or anything else that may matter was edited since it was synced.
+///
+/// `known` contains the changes found by earlier calls for the same request. A build script may
+/// write the same source files in every compiler run, which is only a change the first time.
+async fn has_changed(
+    document: &SyncedDocument,
+    known: &mut HashMap<PathBuf, Option<ContentId>>,
+) -> bool {
+    let session: &WorkspaceSession = &document.session;
+    let documents = session.documents.lock().await;
+    if session.is_config_outdated() {
+        return true;
+    }
+    // Another request may have sent an edit in the meantime, so that nothing is unsent.
+    let mut changed = !documents.is_current(&document.path, &document.snapshot)
+        || documents.edits() != document.edits
+        || documents.has_unread();
+    let Some(unsent) = session.unsent_changes(&documents) else {
+        return true;
+    };
+    drop(documents);
+    let read = run_blocking(move || {
+        let read = |path: PathBuf| (ContentId::of_file(&path), path);
+        Ok(unsent.into_iter().map(read).collect::<Vec<_>>())
+    });
+    let Ok(contents) = read.await else {
+        return true;
+    };
+    for (content, path) in contents {
+        changed |= known.insert(path, content) != Some(content);
+    }
+    changed
+}
+
+/// Collects the diagnostics for `target` and takes into account what errors in other files mean
+/// for them.
+fn summarize(
+    client: &LspClient,
+    target: QueryTarget<'_>,
+    mut verdict: Verdict,
+) -> Result<DiagnosticsSummary> {
+    let store = client.lock_diagnostics()?;
+    let mut summary = store.query(target, MAX_DIAGNOSTICS_CAP);
+    // Other servers only report on open files, so what they know about the rest is accidental.
+    if client.language() == Language::Rust {
+        let errors = store.errors_outside(target);
+        summary.errors_elsewhere = errors.len();
+        summary.first_error_elsewhere = errors.first().map(|error| (*error).clone());
+        let blocking = errors
+            .iter()
+            .any(|error| !is_independent_target(&error.uri, target));
+        if verdict.is_complete() && blocking && !summary.has_errors() {
+            verdict = Verdict::partial(
+                "errors in other files may have kept the compiler from checking this scope",
+            );
+        }
+    }
+    summary.set_verdict(verdict);
+    Ok(summary)
+}
+
+/// Returns true if the file belongs to a test, benchmark or example, on which no other crate
+/// depends, and is not next to the checked file.
+fn is_independent_target(uri: &str, target: QueryTarget<'_>) -> bool {
+    let Ok(path) = uri_to_path(uri) else {
+        return false;
+    };
+    let target_dir = path.ancestors().find(|dir| {
+        let name = dir.file_name().and_then(|name| name.to_str());
+        matches!(name, Some("tests" | "benches" | "examples"))
+            && dir
+                .parent()
+                .is_some_and(|package| package.join("Cargo.toml").is_file())
+    });
+    let checked = match target {
+        QueryTarget::File(uri) => uri_to_path(uri).ok(),
+        QueryTarget::Directory(dir) => Some(dir.to_path_buf()),
+        QueryTarget::Workspace => None,
+    };
+    match (target_dir, checked) {
+        (Some(target_dir), Some(checked)) => !is_path_within_root(&checked, target_dir),
+        _ => false,
     }
 }
 

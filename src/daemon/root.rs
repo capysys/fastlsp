@@ -102,6 +102,22 @@ impl Language {
     }
 }
 
+/// Returns true for source files that are not generated, even if they are in a directory named
+/// `dist` or `build`. Bundlers and compilers write scripts and declarations there, but no other
+/// sources.
+pub fn is_source_in_output(path: &Path) -> bool {
+    match Language::from_path(path) {
+        Ok(Language::JavaScript) | Err(_) => false,
+        Ok(Language::TypeScript) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            ![".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|end| name.ends_with(end))
+        }
+        Ok(Language::Rust | Language::Go | Language::Python) => true,
+    }
+}
+
 /// Information about the enclosing Git repository or linked worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GitWorktreeInfo {
@@ -194,6 +210,28 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     }
 
     fallback_hit
+}
+
+/// Returns the root of the Cargo workspace around the package in `package_root`: the outermost
+/// directory of the same checkout with a manifest that declares one.
+///
+/// Members that such a manifest excludes are not recognized. For them, the result is only a
+/// directory that contains more than necessary.
+pub fn cargo_workspace_root(package_root: &Path) -> PathBuf {
+    let mut found = package_root;
+    for ancestor in package_root.ancestors() {
+        let manifest = fs::read_to_string(ancestor.join("Cargo.toml")).unwrap_or_default();
+        if manifest
+            .lines()
+            .any(|line| line.trim_start().starts_with("[workspace"))
+        {
+            found = ancestor;
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    found.to_path_buf()
 }
 
 /// Detects the enclosing Git repository or linked worktree by walking upward from `start_dir`.

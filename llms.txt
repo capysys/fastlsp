@@ -29,7 +29,7 @@ The schema of all four tools is 1,475 characters, about 369 tokens.
 
 ## MCP tools
 
-- `check`: diagnostics, errors first, up to 20. Arguments: `path` (optional file or directory, default is the working directory).
+- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory).
 - `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `line_hint`, `summary_only`, `path_filter`, `exclude`, `limit`, `offset`.
 - `context`: type signature, documentation and definition of a symbol. Arguments: `file`, `symbol`, and optionally `line_hint`.
 - `outline`: symbols in a file with line ranges. Arguments: `file`.
@@ -42,12 +42,12 @@ The schema of all four tools is 1,475 characters, about 369 tokens.
 - `fastlsp outline <file>`
 - `fastlsp doctor`, `fastlsp status`, `fastlsp stop`
 - `fastlsp install [--dry-run]`: set up detected MCP clients, or only preview the changes. `fastlsp install --print-config json|toml` prints a configuration snippet for any other client
-- `fastlsp hook --file <path>`: post-edit check, silent unless the file has errors
+- `fastlsp hook --file <path>`: post-edit check, always states its status and lists the errors of the file
 - `fastlsp bench`, `fastlsp stats`, `fastlsp ui` (127.0.0.1:4747), `fastlsp update [--check]`
 
 `check`, `impact`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
 
-Exit codes: 0 success, 1 error, 2 invalid arguments, 3 incomplete result because the language server is still indexing. `check` exits with 0 even if it reports errors, so read its output.
+Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid arguments, 3 incomplete result: a `partial` or `stale` check, or a language server that is still indexing. `check` exits with 0 even if it reports errors, so read its output.
 
 ## Language servers, in order of preference
 
@@ -61,7 +61,6 @@ Exit codes: 0 success, 1 error, 2 invalid arguments, 3 incomplete result because
 - Check after an edit, `fastapi/fastapi`: `pyright fastapi` (whole package) 10.27 s, `fastlsp check fastapi/applications.py` (edited file, warm daemon) 1.37 s. 7.5x faster, 8.90 s saved. Recorded with 0.6.0 on Windows 11.
 - References to `match`, `honojs/hono` at `4e045df`: `git grep -nw match -- src` 11,115 tokens, `fastlsp impact src/router.ts match --summary-only` 169 tokens, 98.5% fewer. 16 references across 12 files. Measured with 0.7.0, `o200k_base` encoding.
 - Repeat TypeScript check, `colinhacks/zod`, file unchanged: `tsc --noEmit` (whole project) 11.67 s, `fastlsp check` (one file, warm daemon) 84.1 ms. 138.8x faster. Measured with 0.1.0 on Linux.
-- Repeat Rust check, this repository, file unchanged: 20.5 ms. Measured with 0.1.0 on Windows 11.
 - Daemon status round trip, process start included: 18.7 ms median of 31 runs. Measured with 0.7.0 on Windows 11.
 - Check after an edit, `honojs/hono` at `4e045df`: `tsc --noEmit -p tsconfig.build.json` 1.60 s, `fastlsp check src/context.ts` 140.6 ms. 11.4x faster. Medians, measured with 0.7.0 on Windows 11.
 - Check after an edit, `fastapi/fastapi` at `1144dfe`, measured again with 0.7.0 on Windows 11: 8.88 s and 1.69 s. 5.3x faster.

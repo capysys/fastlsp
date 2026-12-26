@@ -208,7 +208,8 @@ fn cli_marks_incomplete_results_with_a_warning_and_exit_code() {
 
     let check = cli.run(&["check", "main.ts"]);
     assert_eq!(check.status.code(), Some(3), "{check:?}");
-    assert_eq!(stdout(&check), INDEXING_WARNING);
+    let text = stdout(&check);
+    assert!(text.starts_with("[status: partial | scope: file main.ts only | "));
     let impact = cli.run(&["impact", "main.ts", "shared"]);
     assert_eq!(impact.status.code(), Some(3), "{impact:?}");
     let text = stdout(&impact);
@@ -356,11 +357,12 @@ fn directory_check_skips_files_that_are_not_text() {
     std::fs::write(root.join("b_binary.ts"), b"G@\0\x11").expect("write file");
     workspace.write("c_valid.ts", "export const a = 1;\n");
     let check = cli.run(&["check", "."]);
-    assert!(check.status.success(), "{check:?}");
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
     let stdout = String::from_utf8_lossy(&check.stdout).into_owned();
     assert!(stdout.contains("c_valid.ts from server 1"), "{stdout}");
+    assert!(stdout.contains("[status: partial | scope: 0 of 3 files"));
     assert!(
-        stdout.contains("[note: skipped 2 non-UTF-8/binary files]"),
+        stdout.contains("skipped 2 non-UTF-8/binary files"),
         "{stdout}"
     );
     let check = cli.run(&["check", ".", "--json"]);
@@ -403,7 +405,7 @@ fn status_is_an_alias_of_the_daemon_option() {
     assert_eq!(text(&["status"]), "fastlsp daemon is not running.");
     assert_eq!(text(&["daemon", "--status"]), text(&["status"]));
 
-    assert!(cli.run(&["check", "main.ts"]).status.success());
+    cli.expect_partial_check("main.ts");
     let status = text(&["status"]);
     assert!(
         status.starts_with("fastlsp daemon running (pid="),

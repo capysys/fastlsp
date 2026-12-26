@@ -7,6 +7,27 @@ pub struct Position {
     pub character: u32,
 }
 
+impl Position {
+    /// Returns the position after the last character of `text`.
+    pub fn end_of(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut line = 0;
+        let mut start = 0;
+        for (at, byte) in bytes.iter().enumerate() {
+            // LSP also knows `\r` as the end of a line, and `\r\n` as a single one.
+            if *byte == b'\n' || (*byte == b'\r' && bytes.get(at + 1) != Some(&b'\n')) {
+                line += 1;
+                start = at + 1;
+            }
+        }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        Self {
+            line: count(line),
+            character: count(text[start..].encode_utf16().count()),
+        }
+    }
+}
+
 /// LSP half-open text range `[start, end)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Range {
@@ -59,6 +80,19 @@ mod tests {
         let line = "const café = 'ação';";
         let eq_byte = line.find('=').unwrap();
         assert_eq!(utf8_byte_col_to_utf16(line, eq_byte), 11);
+    }
+
+    #[test]
+    fn end_of_text_counts_lines_like_lsp() {
+        let end = |text| {
+            let Position { line, character } = Position::end_of(text);
+            (line, character)
+        };
+        assert_eq!(end(""), (0, 0));
+        assert_eq!(end("let a"), (0, 5));
+        assert_eq!(end("a\nb\n"), (2, 0));
+        assert_eq!(end("a\r\nb\rc\r"), (3, 0));
+        assert_eq!(end("a\r\n\u{2028}\u{1F680}é"), (1, 4));
     }
 
     #[test]

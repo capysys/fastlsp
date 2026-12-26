@@ -97,7 +97,7 @@ try {
 
   step = "check reports no error in a correct file";
   const cold = fastlsp.untilReady(repo, ["check", "main.go"]);
-  assert.match(cold.stdout, /No diagnostics\./);
+  assert.match(cold.stdout, /No diagnostics\.\n\[status: complete/);
   report.timings.cold_check = { runs: 1, ms: cold.ms };
   console.log(`ok  ${step}`);
 

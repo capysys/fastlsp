@@ -4,6 +4,8 @@ Measurements of fastlsp 0.7.0 on four repositories, taken with [`scripts/bench-v
 
 In short: after an edit, fastlsp answers faster than `pyright` and `tsc`, and slower than an incremental `cargo check`. Repeated questions about unchanged files take a few milliseconds over MCP.
 
+The Rust numbers for unchanged files no longer apply to `check` since 0.7.2, which waits for a compiler run on every call. In this repository, `fastlsp check src/error.rs` now takes 467 ms on an unchanged file (median of 11 runs) and 2.50 s after an edit (median of 7 runs), on the same machine.
+
 ## Setup
 
 | | |

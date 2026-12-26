@@ -7,13 +7,18 @@ use tokio::time::timeout;
 use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::compiler::CompilerResults;
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
+use crate::lsp::verdict::{CheckStatus, Verdict};
 
 /// Extra time for a push that trails a pull response or the end of background work.
 const TRAILING_PUSH_GRACE: Duration = Duration::from_millis(250);
 
 /// Limit on pulls repeated for refresh requests, in case a server answers every pull with one.
 const MAX_REFRESH_PULLS: usize = 5;
+
+/// Code of the diagnostic of `rust-analyzer` for a file outside every module tree.
+const UNLINKED_FILE: &str = "unlinked-file";
 
 /// Limit for the first sign of life from a server that has not said anything about loading.
 const SILENT_SERVER_LIMIT: Duration = Duration::from_secs(5);
@@ -76,8 +81,29 @@ pub struct DiagnosticsTarget<'a> {
     /// Diagnostics store revision read just before `version` was sent.
     pub push_baseline: u64,
     pub sent_at: Instant,
+    /// When all known changes had been sent. A compiler run has to begin later to cover them.
+    pub synced_at: Instant,
     /// Also wait for background work to finish, since it may cover any file.
     pub workspace_wide: bool,
+}
+
+/// The end of the wait for diagnostics. Read them before dropping this: until then, no other
+/// request makes the compiler run again, which would withdraw them.
+pub struct Settled<'a> {
+    pub verdict: Verdict,
+    compiler: Option<CompilerResults<'a>>,
+}
+
+impl Settled<'_> {
+    /// Returns false if the server has loaded the project again and dropped the results of the
+    /// compiler, or is about to.
+    pub fn is_current(&self, client: &LspClient) -> bool {
+        self.compiler.as_ref().is_none_or(|results| {
+            let progress = client.progress();
+            results.generation == Some(progress.generation())
+                && !progress.is_loading(QueryScope::File)
+        })
+    }
 }
 
 /// Result of the latest request for diagnostics.
@@ -105,6 +131,8 @@ struct Observation {
     /// Pushed diagnostics are the only source, and one that covers the synced version, or
     /// replaces an early one that only claims to, is certain to come.
     awaiting_push: bool,
+    /// Every push may be followed by another one with more diagnostics.
+    unfinished_pushes: bool,
     /// The project is still being loaded, so any diagnostics are preliminary.
     loading: bool,
     /// The server is busy, with loading or anything else.
@@ -126,8 +154,9 @@ impl Observation {
             let unfinished = self.workspace_wide && self.indexing;
             return unfinished.then(|| started + wait.cold_start);
         }
+        // A server that also pushes does so for what it leaves out of its answers to pulls.
         let answered = (self.fresh_push && !self.may_be_cleared())
-            || (self.pull == PullOutcome::Items && !self.push_items);
+            || (self.pull == PullOutcome::Items && !self.session_published);
         let starting = started < self.initialized_at + wait.cold_start;
 
         if self.indexing {
@@ -160,8 +189,10 @@ impl Observation {
             PullOutcome::Unavailable => idle_since + wait.push,
             // Pushed results from an earlier version should be replaced, unless the
             // server finished its work without changing them.
-            _ if self.push_items && settled_after_sync.is_none() => self.sent_at + wait.push,
-            _ if self.push_items || self.session_published || self.seen_progress || starting => {
+            _ if (self.push_items || self.session_published) && settled_after_sync.is_none() => {
+                self.sent_at + wait.push
+            }
+            _ if self.session_published || self.seen_progress || starting => {
                 idle_since + TRAILING_PUSH_GRACE
             }
             // A server that only answers pulls has nothing more to say.
@@ -182,6 +213,35 @@ impl Observation {
         self.indexing && (self.workspace_wide || !self.fresh_push || self.is_empty())
     }
 
+    /// Returns how far the stored diagnostics can be relied on once waiting is over.
+    fn verdict(&self) -> Verdict {
+        let settled_after_sync = self.settled_at.is_some_and(|at| at > self.sent_at);
+        let has_old_items = self.push_items && !self.fresh_push && !settled_after_sync;
+        if self.pull != PullOutcome::Complete && has_old_items {
+            return Verdict::stale("the language server has not replaced its earlier report yet");
+        }
+        let complete_pull = self.pull == PullOutcome::Complete;
+        if self.is_incomplete() || (self.indexing && !complete_pull) {
+            return Verdict::partial("the language server is still analyzing the project");
+        }
+        if complete_pull {
+            return Verdict::complete();
+        }
+        if self.unfinished_pushes {
+            return Verdict::partial(
+                "the language server reports in parts without saying which one is the last",
+            );
+        }
+        if self.fresh_push {
+            return Verdict::complete();
+        }
+        let answered = self.pull != PullOutcome::Unavailable;
+        if answered && (!self.session_published || settled_after_sync) {
+            return Verdict::complete();
+        }
+        Verdict::partial("the language server has not reported on this version of the file")
+    }
+
     fn is_empty(&self) -> bool {
         !self.push_items && self.pull != PullOutcome::Items
     }
@@ -199,18 +259,117 @@ impl LspClient {
     /// Refreshes pulled diagnostics and waits, within bounds, for pushed diagnostics that
     /// cover `target`. Wakes on server activity instead of polling.
     ///
-    /// Returns true when the server is still indexing or has not reported on `target`, in
-    /// which case an empty result does not mean the document is clean.
+    /// Only if the returned verdict is complete does an empty result mean that the document has
+    /// no problems.
     pub async fn settle_diagnostics(
         &self,
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
-    ) -> Result<bool> {
+    ) -> Result<Settled<'_>> {
+        if self.language() == Language::Rust {
+            return self.settle_compiled(target, wait).await;
+        }
+        let mut verdict = self.settle_analyzed(target, wait).await?;
+        if verdict.is_complete() {
+            if let Some(problem) = self.config_problem(target.uri).await? {
+                verdict = Verdict::partial(format!(
+                    "the project configuration is not applied as written: {problem}"
+                ));
+            }
+        }
+        Ok(Settled {
+            verdict,
+            compiler: None,
+        })
+    }
+
+    /// Waits for the compiler, whose errors the language server only passes on.
+    async fn settle_compiled(
+        &self,
+        target: &DiagnosticsTarget<'_>,
+        wait: &DiagnosticsWait,
+    ) -> Result<Settled<'_>> {
+        if !self.capabilities().runs_compiler {
+            let mut verdict = self.settle_analyzed(target, wait).await?;
+            if verdict.is_complete() {
+                verdict = Verdict::partial(
+                    "this language server does not tell whether the compiler has run",
+                );
+            }
+            return Ok(Settled {
+                verdict,
+                compiler: None,
+            });
+        }
+
+        let deadline = Instant::now() + wait.cold_start;
+        let results = self.run_compiler(target.synced_at, deadline).await?;
+        let verdict = results.verdict.clone();
+        let settled = |verdict| Settled {
+            verdict,
+            compiler: Some(results),
+        };
+        // The own analysis of the server adds what the compiler leaves to it, such as code that
+        // is not part of any crate.
+        let mut refreshes;
+        let mut pulls = 0;
+        loop {
+            refreshes = self.diagnostic_refreshes();
+            self.refresh_pull(target.uri).await?;
+            pulls += 1;
+            if self.diagnostic_refreshes() == refreshes || pulls >= MAX_REFRESH_PULLS {
+                break;
+            }
+        }
+
+        let store = self.lock_diagnostics()?;
+        if !target.workspace_wide && store.has_pulled_code(target.uri, UNLINKED_FILE) {
+            return Ok(settled(Verdict::partial(
+                "the file is not part of any crate, so the compiler does not see it",
+            )));
+        }
+        let reported_before = store.has_push_items(target.uri)
+            && !store.has_fresh_push(target.uri, target.push_baseline, target.version);
+        Ok(settled(match verdict.reason {
+            Some(reason) if verdict.status == CheckStatus::Partial && reported_before => {
+                Verdict::stale(reason)
+            }
+            reason => Verdict {
+                status: verdict.status,
+                reason,
+            },
+        }))
+    }
+
+    /// Returns why the server analyzes the project under other rules than its command line
+    /// counterpart, which refuses to work with a broken configuration.
+    async fn config_problem(&self, uri: &str) -> Result<Option<String>> {
+        if let Some(problem) = self.progress().config_problem() {
+            return Ok(Some(problem.to_string()));
+        }
+        if !self.capabilities().tsserver_requests {
+            return Ok(None);
+        }
+        match self.tsserver_project_problem(uri).await {
+            Err(FastLspError::ServerExited(reason)) => Err(FastLspError::ServerExited(reason)),
+            // Not every version answers this.
+            Err(_) => Ok(None),
+            Ok(problem) => Ok(problem),
+        }
+    }
+
+    /// Waits for the report of a server that analyzes files on its own.
+    async fn settle_analyzed(
+        &self,
+        target: &DiagnosticsTarget<'_>,
+        wait: &DiagnosticsWait,
+    ) -> Result<Verdict> {
+        let still_loading = || Verdict::partial("the language server is still loading the project");
         let started = Instant::now();
         // Reports made before the project is loaded lack most errors and contain false ones.
         let deadline = started + wait.cold_start;
         if !self.wait_until_loaded(QueryScope::File, deadline).await? {
-            return Ok(true);
+            return Ok(still_loading());
         }
 
         let mut activity = self.subscribe_activity();
@@ -265,7 +424,7 @@ impl LspClient {
                     // The server says whether it is done right after the push.
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if !self.wait_for_barrier(remaining).await? {
-                        return Ok(true);
+                        return Ok(still_loading());
                     }
                     if !self.progress().is_analyzing() {
                         self.lock_diagnostics()?
@@ -292,6 +451,7 @@ impl LspClient {
                     fresh_push,
                     awaiting_push: (analyzing || (will_push && !fresh_push))
                         && pull == PullOutcome::Unavailable,
+                    unfinished_pushes: progress.signal() == ReadinessSignal::ProjectLoad,
                     loading,
                     published,
                     push_items: store.has_push_items(target.uri),
@@ -310,7 +470,7 @@ impl LspClient {
                 .map(|at| at.saturating_duration_since(Instant::now()))
                 .filter(|left| !left.is_zero());
             let Some(remaining) = remaining else {
-                return Ok(observation.is_incomplete());
+                return Ok(observation.verdict());
             };
             let _ = timeout(remaining, activity.changed()).await;
         }
@@ -364,6 +524,7 @@ mod tests {
             push_items: false,
             session_published: true,
             awaiting_push: false,
+            unfinished_pushes: false,
             loading: false,
             indexing: false,
             seen_progress: false,
@@ -382,17 +543,46 @@ mod tests {
         seen.fresh_push = true;
         assert_eq!(seen.deadline(now, &WAIT), None);
 
-        assert_eq!(
-            warm(now, PullOutcome::Items).deadline(now, &WAIT),
-            None,
-            "pulled items are final when nothing outdated was pushed"
-        );
+        // What a server has found itself says nothing about what it is going to push.
+        let hybrid = warm(now, PullOutcome::Items);
+        assert_eq!(hybrid.deadline(now, &WAIT), Some(now + WAIT.push));
+        assert_eq!(hybrid.verdict().status, CheckStatus::Partial);
 
         // A server that never pushes is trusted as soon as it answers a pull.
         let mut pull_only = warm(now, PullOutcome::Empty);
         pull_only.published = false;
         pull_only.session_published = false;
         assert_eq!(pull_only.deadline(now, &WAIT), None);
+        assert!(pull_only.verdict().is_complete());
+        pull_only.pull = PullOutcome::Items;
+        assert_eq!(pull_only.deadline(now, &WAIT), None);
+        assert!(pull_only.verdict().is_complete());
+    }
+
+    #[test]
+    fn only_a_report_on_the_current_version_is_complete() {
+        let now = Instant::now() + Duration::from_secs(120);
+        let mut seen = warm(now, PullOutcome::Unavailable);
+        // Silence of an idle server is no report.
+        assert_eq!(seen.verdict().status, CheckStatus::Partial);
+        seen.push_items = true;
+        assert_eq!(seen.verdict().status, CheckStatus::Stale);
+        seen.fresh_push = true;
+        assert!(seen.verdict().is_complete());
+        seen.unfinished_pushes = true;
+        assert_eq!(seen.verdict().status, CheckStatus::Partial);
+        seen.pull = PullOutcome::Complete;
+        assert!(seen.verdict().is_complete());
+
+        // The server withdrew nothing while working on the new version.
+        let mut seen = warm(now, PullOutcome::Empty);
+        assert_eq!(seen.verdict().status, CheckStatus::Partial);
+        seen.settled_at = Some(now + Duration::from_millis(100));
+        assert!(seen.verdict().is_complete());
+        seen.indexing = true;
+        seen.fresh_push = true;
+        seen.push_items = true;
+        assert_eq!(seen.verdict().status, CheckStatus::Partial);
     }
 
     #[test]

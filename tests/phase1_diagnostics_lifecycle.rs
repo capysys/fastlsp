@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use fastlsp::daemon::server::DaemonConfig;
 use fastlsp::lsp::settle::WaitLimits;
+use fastlsp::lsp::verdict::CheckStatus;
 use fastlsp::tools::check::format_check_text;
-use fastlsp::tools::INDEXING_WARNING;
 use serde_json::json;
 use support::{
     crash_process, fake_server, kill_process, messages, wait_until, Cli, Daemon, Workspace,
@@ -99,7 +99,9 @@ fn indexing_server_is_never_reported_as_clean() {
     let summary = daemon.check(&file);
     assert!(summary.diagnostics.is_empty());
     assert!(summary.indexing);
-    assert_eq!(format_check_text(&summary, None), INDEXING_WARNING);
+    assert_eq!(summary.status, CheckStatus::Partial);
+    let text = format_check_text(&summary, None);
+    assert!(text.starts_with("[status: partial | "), "{text}");
     assert!(started.elapsed() >= Duration::from_millis(600));
 
     assert!(daemon.check_workspace(&file).indexing);
@@ -112,7 +114,10 @@ fn indexing_server_is_never_reported_as_clean() {
     });
     let summary = daemon.check(&file);
     assert!(!summary.indexing);
-    assert_eq!(format_check_text(&summary, None), "No diagnostics.");
+    assert_eq!(
+        format_check_text(&summary, None),
+        "No diagnostics.\n[status: complete]"
+    );
 }
 
 fn empty_pull_keeps_pushed_diagnostics_and_scopes_apply() {
@@ -351,14 +356,19 @@ fn cli_reports_indexing_and_prunes_dead_server() {
     let hook = cli.spawn(&["hook", "--file", "main.ts"]);
     let check = check.wait_with_output().expect("wait for check");
     assert_eq!(check.status.code(), Some(3), "{check:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&check.stdout).trim(),
-        INDEXING_WARNING
+    let text = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert!(
+        text.starts_with("[status: partial | scope: file main.ts only | "),
+        "{text}"
     );
-    // The hook reports errors only; it must not turn a pending result into output.
+    // A silent hook would pass for a clean file.
     let hook = hook.wait_with_output().expect("wait for hook");
-    assert!(hook.status.success(), "{hook:?}");
-    assert!(hook.stdout.is_empty() && hook.stderr.is_empty(), "{hook:?}");
+    assert_eq!(hook.status.code(), Some(3), "{hook:?}");
+    let text = String::from_utf8_lossy(&hook.stdout).into_owned();
+    assert!(
+        text.starts_with("[fastlsp] partial: no verdict on main.ts (only this file): "),
+        "{text}"
+    );
 
     let active = cli.active_workspaces();
     assert_eq!(active.len(), 1);
@@ -373,8 +383,7 @@ fn unix_daemon_is_detached_exclusive_and_stops_on_sigterm() {
     let workspace = Workspace::new("echo");
     workspace.write("main.ts", "export const a = 1;\n");
     let cli = Cli::new(&workspace);
-    let check = cli.run(&["check", "main.ts"]);
-    assert!(check.status.success(), "{check:?}");
+    cli.expect_partial_check("main.ts");
     let pid = cli.daemon_pid().expect("daemon running");
     let socket = cli.home.path().join("fastlsp").join("fastlsp.sock");
     assert!(socket.exists());
@@ -406,8 +415,7 @@ fn linux_servers_do_not_outlive_a_killed_daemon() {
     let workspace = Workspace::new("ignores-eof");
     workspace.write("main.ts", "export const a = 1;\n");
     let cli = Cli::new(&workspace);
-    let check = cli.run(&["check", "main.ts"]);
-    assert!(check.status.success(), "{check:?}");
+    cli.expect_partial_check("main.ts");
     let server = cli.active_workspaces()[0]["pid"].as_u64().expect("pid");
 
     let daemon = cli.daemon_pid().expect("daemon running");

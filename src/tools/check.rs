@@ -1,26 +1,61 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::json;
+use tokio::time::{timeout_at, Instant};
 
-use crate::daemon::root::confine_path_to_workspace;
+use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
+use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
+use crate::tools::sources::{collect_source_files, plan_check, CheckUnit};
 use crate::tools::{
-    confine_to_current_workspace, find_representative_source_file, finish_report,
-    format_uri_display, ToolBackend,
+    confine_to_current_workspace, format_path_display, format_uri_display, ToolBackend,
 };
+
+/// Files checked at the same time in a directory.
+const PARALLEL_CHECKS: usize = 8;
+
+/// Time after which no further files of a directory are checked, so that the answer arrives
+/// within the minute that MCP clients commonly allow for a call.
+const DIRECTORY_LIMIT: Duration = Duration::from_secs(45);
+
+/// Characters of a reason that are shown. Servers may quote the whole output of a command.
+const MAX_REASON_CHARS: usize = 300;
 
 /// Resolved target for a `check` invocation.
 #[derive(Debug, Clone)]
 pub struct CheckTarget {
-    pub file: PathBuf,
+    /// The requested file or directory.
+    pub path: PathBuf,
     pub workspace_root: PathBuf,
-    pub workspace_wide: bool,
+    pub kind: ScopeKind,
+    /// Requests that together cover the target. Never empty.
+    pub units: Vec<CheckUnit>,
     /// Source files in the requested directory that are not UTF-8 text.
     pub skipped_files: usize,
+    /// The directory is too large to look at all of its files.
+    pub truncated: bool,
 }
 
-/// Resolves an optional file or directory path into a canonical target file
+impl CheckTarget {
+    /// Returns a file that belongs to the target.
+    pub fn representative(&self) -> &Path {
+        self.units.first().map_or(&self.path, |unit| &unit.file)
+    }
+
+    fn scope(&self, files_checked: usize) -> CheckScope {
+        CheckScope {
+            kind: self.kind,
+            path: self.path.display().to_string(),
+            files_checked,
+            files_total: self.skipped_files
+                + self.units.iter().map(|unit| unit.files).sum::<usize>(),
+        }
+    }
+}
+
+/// Resolves an optional file or directory path into the files to check, all of them
 /// strictly confined within the current workspace root.
 pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
     let raw = match path {
@@ -30,32 +65,41 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
     let (canonical, workspace_root) = confine_to_current_workspace(&raw)?;
 
     if canonical.is_file() {
+        Language::from_path(&canonical)?;
+        let unit = CheckUnit {
+            file: canonical.clone(),
+            files: 1,
+            whole_project: false,
+        };
         return Ok(CheckTarget {
-            file: canonical,
+            path: canonical,
             workspace_root,
-            workspace_wide: false,
+            kind: ScopeKind::File,
+            units: vec![unit],
             skipped_files: 0,
+            truncated: false,
         });
     }
 
     if canonical.is_dir() {
-        let search = find_representative_source_file(&canonical);
-        let rep = search.file.ok_or_else(|| {
+        let found = collect_source_files(&canonical);
+        if found.files.is_empty() {
             let mut message = format!(
                 "no supported source files found under {}",
                 canonical.display()
             );
-            if search.skipped > 0 {
-                message.push_str(&format!(" ({})", describe_skipped(search.skipped)));
+            if found.skipped > 0 {
+                message.push_str(&format!(" ({})", describe_skipped(found.skipped)));
             }
-            FastLspError::LanguageUnsupported(message)
-        })?;
-        let confined_rep = confine_path_to_workspace(&rep, &workspace_root)?;
+            return Err(FastLspError::LanguageUnsupported(message));
+        }
         return Ok(CheckTarget {
-            file: confined_rep,
+            path: canonical,
             workspace_root,
-            workspace_wide: true,
-            skipped_files: search.skipped,
+            kind: ScopeKind::Directory,
+            units: plan_check(&found.files),
+            skipped_files: found.skipped,
+            truncated: found.truncated,
         });
     }
 
@@ -79,22 +123,203 @@ pub async fn execute_check_on(
     backend: &ToolBackend,
     target: &CheckTarget,
 ) -> Result<DiagnosticsSummary> {
-    let resp = backend
-        .request(
-            "lsp/check",
-            json!({
-                "file": target.file.display().to_string(),
-                "workspace_root": target.workspace_root.display().to_string(),
-                "workspace_wide": target.workspace_wide
-            }),
-            true,
-        )
-        .await?;
+    match (target.kind, target.units.as_slice()) {
+        (ScopeKind::File, [unit]) => {
+            let mut summary = check_unit(backend, target, unit).await?;
+            let checked = usize::from(summary.status != CheckStatus::Unavailable);
+            summary.scope = Some(target.scope(checked));
+            Ok(summary)
+        }
+        _ => check_directory(backend, target).await,
+    }
+}
 
+async fn check_unit(
+    backend: &ToolBackend,
+    target: &CheckTarget,
+    unit: &CheckUnit,
+) -> Result<DiagnosticsSummary> {
+    let mut params = json!({
+        "file": unit.file.display().to_string(),
+        "workspace_root": target.workspace_root.display().to_string(),
+        "workspace_wide": unit.whole_project
+    });
+    if unit.whole_project {
+        params["directory"] = json!(target.path.display().to_string());
+    }
+    let resp = backend.request("lsp/check", params, true).await?;
     let mut summary: DiagnosticsSummary = serde_json::from_value(resp)?;
     enforce_check_cap(&mut summary);
-    summary.skipped_files = target.skipped_files;
     Ok(summary)
+}
+
+/// Checks all files of a directory and merges the results.
+async fn check_directory(
+    backend: &ToolBackend,
+    target: &CheckTarget,
+) -> Result<DiagnosticsSummary> {
+    let deadline = Instant::now() + DIRECTORY_LIMIT;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let merged = std::sync::Mutex::new(Merged::default());
+    let work = |limit: usize| {
+        let (next, merged) = (&next, &merged);
+        async move {
+            for _ in 0..limit {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(unit) = target.units.get(index) else {
+                    return;
+                };
+                // On the heap, because eight of them do not fit on the stack of the main thread.
+                let request = Box::pin(check_unit(backend, target, unit));
+                let Ok(result) = timeout_at(deadline, request).await else {
+                    return;
+                };
+                if let Ok(mut merged) = merged.lock() {
+                    merged.add(unit, result);
+                }
+            }
+        }
+    };
+    // The first request starts the daemon and the server, which the others would only wait for.
+    work(1).await;
+    // All of them run on this task, since requests spend their time waiting.
+    let workers: [_; PARALLEL_CHECKS] = std::array::from_fn(|_| work(usize::MAX));
+    let [a, b, c, d, e, f, g, h] = workers;
+    tokio::join!(a, b, c, d, e, f, g, h);
+
+    let merged = std::mem::take(
+        &mut *merged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    merged.finish(target)
+}
+
+/// Results of the requests answered so far.
+#[derive(Default)]
+struct Merged {
+    summary: DiagnosticsSummary,
+    answered: usize,
+    files_complete: usize,
+    /// The first request that failed, and how many files all of them were about.
+    failed: Option<(FastLspError, usize)>,
+    /// The first incomplete result, the worst status and how many files they are about.
+    incomplete: Option<(PathBuf, String, CheckStatus, usize)>,
+}
+
+impl Merged {
+    fn add(&mut self, unit: &CheckUnit, result: Result<DiagnosticsSummary>) {
+        self.answered += 1;
+        let part = match result {
+            Ok(part) => part,
+            Err(err) => {
+                let failed = self.failed.get_or_insert((err, 0));
+                failed.1 += unit.files;
+                return;
+            }
+        };
+        if part.is_complete() {
+            self.files_complete += unit.files;
+        } else {
+            let reason = part.reason.unwrap_or_default();
+            let incomplete =
+                self.incomplete
+                    .get_or_insert((unit.file.clone(), reason, part.status, 0));
+            incomplete.2 = incomplete.2.max(part.status);
+            incomplete.3 += unit.files;
+        }
+        self.summary.total_count += part.total_count;
+        self.summary.diagnostics.extend(part.diagnostics);
+        self.summary.errors_elsewhere += part.errors_elsewhere;
+        if self.summary.first_error_elsewhere.is_none() {
+            self.summary.first_error_elsewhere = part.first_error_elsewhere;
+        }
+    }
+
+    fn finish(self, target: &CheckTarget) -> Result<DiagnosticsSummary> {
+        let mut summary = self.summary;
+        let nothing_checked = self.files_complete == 0 && self.incomplete.is_none();
+        let mut verdict = match (self.failed, self.incomplete) {
+            (Some((err, _)), _) if nothing_checked => return Err(err),
+            (Some((err, files)), _) => Verdict::partial(format!(
+                "{} could not be checked: {}",
+                describe_files(files),
+                err.user_message()
+            )),
+            (None, Some((file, reason, status, files))) => {
+                let file = format_path_display(&file, Some(&target.path));
+                let status = match status {
+                    // Something else was checked.
+                    CheckStatus::Unavailable if self.files_complete > 0 => CheckStatus::Partial,
+                    status => status,
+                };
+                Verdict {
+                    status,
+                    reason: Some(format!(
+                        "{} affected, first {file}: {reason}",
+                        describe_files(files)
+                    )),
+                }
+            }
+            (None, None) if self.answered < target.units.len() => {
+                Verdict::partial("the time limit for one call was reached, check subdirectories")
+            }
+            (None, None) if target.truncated => {
+                Verdict::partial("the directory has too many files or cannot be read completely, check subdirectories")
+            }
+            (None, None) => Verdict::complete(),
+        };
+        if target.skipped_files > 0 {
+            let skipped = describe_skipped(target.skipped_files);
+            verdict = match verdict.reason {
+                Some(reason) => Verdict {
+                    reason: Some(format!("{skipped}; {reason}")),
+                    ..verdict
+                },
+                None => Verdict::partial(skipped),
+            };
+        }
+        summary.diagnostics.sort_by(|a, b| {
+            (a.severity, &a.uri, a.range, &a.message)
+                .cmp(&(b.severity, &b.uri, b.range, &b.message))
+        });
+        summary.diagnostics.truncate(MAX_DIAGNOSTICS_CAP);
+        summary.truncated_count = summary
+            .total_count
+            .saturating_sub(summary.diagnostics.len());
+        summary.overflow_notice = (summary.truncated_count > 0)
+            .then(|| format!("...and {} more", summary.truncated_count));
+        summary.skipped_files = target.skipped_files;
+        summary.scope = Some(target.scope(self.files_complete));
+        summary.set_verdict(verdict);
+        Ok(summary)
+    }
+}
+
+/// Describes a check that failed, so that this is not mistaken for a result.
+pub fn failed_check(path: Option<&Path>, err: &FastLspError) -> DiagnosticsSummary {
+    let path = path.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let kind = if path.is_dir() {
+        ScopeKind::Directory
+    } else {
+        ScopeKind::File
+    };
+    let mut summary = DiagnosticsSummary {
+        scope: Some(CheckScope {
+            kind,
+            path: path.display().to_string(),
+            files_checked: 0,
+            files_total: usize::from(kind == ScopeKind::File),
+        }),
+        ..DiagnosticsSummary::default()
+    };
+    summary.set_verdict(Verdict::unavailable(err.user_message()));
+    summary
+}
+
+fn describe_files(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("{count} {noun}")
 }
 
 fn describe_skipped(count: usize) -> String {
@@ -113,9 +338,12 @@ pub fn enforce_check_cap(summary: &mut DiagnosticsSummary) {
 }
 
 /// Formats `DiagnosticsSummary` into a compact, deterministic text report.
+///
+/// The last line states the status and the scope. Only a complete result without diagnostics
+/// says that there are none.
 pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
-    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 3);
-    if summary.diagnostics.is_empty() && !summary.indexing {
+    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 4);
+    if summary.diagnostics.is_empty() && summary.is_complete() {
         lines.push("No diagnostics.".to_string());
     }
     for diag in &summary.diagnostics {
@@ -124,13 +352,63 @@ pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> St
     if let Some(notice) = &summary.overflow_notice {
         lines.push(notice.clone());
     }
-    if summary.skipped_files > 0 {
-        lines.push(format!(
-            "[note: {}]",
-            describe_skipped(summary.skipped_files)
-        ));
+    if let Some(note) = describe_errors_elsewhere(summary, cwd) {
+        lines.push(format!("[note: {note}]"));
     }
-    finish_report(lines, summary.indexing)
+    lines.push(format_status_line(summary, cwd));
+    lines.join("\n")
+}
+
+/// Formats the line that tells how far the result can be relied on.
+fn format_status_line(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
+    let mut line = format!("[status: {}", summary.status.label());
+    if let Some(scope) = &summary.scope {
+        line.push_str(" | scope: ");
+        line.push_str(&describe_scope(scope, cwd));
+    }
+    if let Some(reason) = short_reason(summary) {
+        line.push_str(" | ");
+        line.push_str(&reason);
+    }
+    line.push(']');
+    line
+}
+
+pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
+    let path = format_path_display(Path::new(&scope.path), cwd);
+    match scope.kind {
+        ScopeKind::File => format!("file {path} only"),
+        ScopeKind::Directory => {
+            let (checked, total) = (scope.files_checked, scope.files_total);
+            format!("{checked} of {} in {path}", describe_files(total))
+        }
+    }
+}
+
+/// Returns why the result is not complete, on one line of limited length.
+pub(crate) fn short_reason(summary: &DiagnosticsSummary) -> Option<String> {
+    let reason = summary.reason.as_deref()?;
+    let words: Vec<&str> = reason.split_whitespace().collect();
+    let reason = words.join(" ");
+    if reason.chars().count() <= MAX_REASON_CHARS {
+        return Some(reason);
+    }
+    let short: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    Some(format!("{short}..."))
+}
+
+/// Points to compiler errors outside the scope, such as in callers of a changed function.
+pub(crate) fn describe_errors_elsewhere(
+    summary: &DiagnosticsSummary,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let first = summary.first_error_elsewhere.as_ref()?;
+    let count = summary.errors_elsewhere;
+    let noun = if count == 1 { "error" } else { "errors" };
+    Some(format!(
+        "{count} {noun} in other files, first {}",
+        format_diagnostic_line(first, cwd)
+    ))
 }
 
 fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
@@ -152,41 +430,71 @@ fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::DaemonError;
     use crate::lsp::diagnostics::DiagnosticSeverity;
     use crate::lsp::encoding::{Position, Range};
-    use crate::tools::INDEXING_WARNING;
+
+    fn error(uri: &str, line: u32, message: &str) -> DiagnosticItem {
+        let position = |character| Position { line, character };
+        DiagnosticItem {
+            uri: uri.to_string(),
+            range: Range {
+                start: position(0),
+                end: position(4),
+            },
+            severity: DiagnosticSeverity::Error,
+            code: Some("E0308".to_string()),
+            source: Some("rustc".to_string()),
+            message: message.to_string(),
+        }
+    }
+
+    fn result(verdict: Verdict, diagnostics: Vec<DiagnosticItem>) -> DiagnosticsSummary {
+        let mut summary = DiagnosticsSummary {
+            total_count: diagnostics.len(),
+            diagnostics,
+            ..DiagnosticsSummary::default()
+        };
+        summary.set_verdict(verdict);
+        summary
+    }
+
+    fn unit(name: &str, files: usize) -> CheckUnit {
+        CheckUnit {
+            file: PathBuf::from("/repo").join(name),
+            files,
+            whole_project: files > 1,
+        }
+    }
+
+    fn directory(units: Vec<CheckUnit>) -> CheckTarget {
+        CheckTarget {
+            path: PathBuf::from("/repo"),
+            workspace_root: PathBuf::from("/repo"),
+            kind: ScopeKind::Directory,
+            units,
+            skipped_files: 0,
+            truncated: false,
+        }
+    }
+
+    fn merge(
+        target: &CheckTarget,
+        results: Vec<Result<DiagnosticsSummary>>,
+    ) -> Result<DiagnosticsSummary> {
+        let mut merged = Merged::default();
+        for (unit, result) in target.units.iter().zip(results) {
+            merged.add(unit, result);
+        }
+        merged.finish(target)
+    }
 
     #[test]
     fn formats_capped_diagnostics_with_overflow_footer() {
-        let mut items = Vec::new();
-        for i in 0..25u32 {
-            items.push(DiagnosticItem {
-                uri: "file:///repo/src/lib.rs".to_string(),
-                range: Range {
-                    start: Position {
-                        line: i,
-                        character: 0,
-                    },
-                    end: Position {
-                        line: i,
-                        character: 4,
-                    },
-                },
-                severity: DiagnosticSeverity::Error,
-                code: Some("E0308".to_string()),
-                source: Some("rustc".to_string()),
-                message: format!("error {i}"),
-            });
-        }
-
-        let mut summary = DiagnosticsSummary {
-            diagnostics: items,
-            total_count: 25,
-            truncated_count: 0,
-            overflow_notice: None,
-            indexing: false,
-            skipped_files: 0,
-        };
+        let items = (0..25)
+            .map(|i| error("file:///repo/src/lib.rs", i, &format!("error {i}")))
+            .collect();
+        let mut summary = result(Verdict::complete(), items);
         enforce_check_cap(&mut summary);
         assert_eq!(summary.diagnostics.len(), MAX_DIAGNOSTICS_CAP);
         assert_eq!(summary.truncated_count, 5);
@@ -194,36 +502,150 @@ mod tests {
 
         let text = format_check_text(&summary, None);
         assert!(text.contains("[error]"));
-        assert!(text.ends_with("...and 5 more"));
-
-        summary.indexing = true;
-        let text = format_check_text(&summary, None);
-        assert!(text.ends_with(&format!("...and 5 more\n{INDEXING_WARNING}")));
+        assert!(text.ends_with("...and 5 more\n[status: complete]"));
     }
 
     #[test]
-    fn empty_result_is_only_clean_when_server_is_not_indexing() {
-        let mut summary = DiagnosticsSummary::default();
-        assert_eq!(format_check_text(&summary, None), "No diagnostics.");
-        summary.indexing = true;
-        assert_eq!(format_check_text(&summary, None), INDEXING_WARNING);
-    }
-
-    #[test]
-    fn skipped_files_are_mentioned_before_the_warning() {
-        let mut summary = DiagnosticsSummary {
-            skipped_files: 1,
-            ..DiagnosticsSummary::default()
+    fn only_a_complete_result_says_that_there_are_no_diagnostics() {
+        let text = |verdict| {
+            let mut summary = result(verdict, Vec::new());
+            summary.scope = Some(CheckScope {
+                kind: ScopeKind::File,
+                path: "/repo/a.ts".to_string(),
+                files_checked: 1,
+                files_total: 1,
+            });
+            format_check_text(&summary, Some(Path::new("/repo")))
         };
         assert_eq!(
-            format_check_text(&summary, None),
-            "No diagnostics.\n[note: skipped 1 non-UTF-8/binary file]"
+            text(Verdict::complete()),
+            "No diagnostics.\n[status: complete | scope: file a.ts only]"
         );
-        summary.skipped_files = 2;
-        summary.indexing = true;
+        assert_eq!(
+            text(Verdict::partial("still\n  loading")),
+            "[status: partial | scope: file a.ts only | still loading]"
+        );
+        assert_eq!(
+            text(Verdict::stale("old")),
+            "[status: stale | scope: file a.ts only | old]"
+        );
+        let long = text(Verdict::unavailable("x".repeat(5_000)));
+        assert!(long.starts_with("[status: unavailable | ") && long.len() < 400);
+        // A result without a status, as from a server of another version.
+        let unknown = format_check_text(&DiagnosticsSummary::default(), None);
+        assert_eq!(unknown, "[status: partial]");
+    }
+
+    #[test]
+    fn errors_in_other_files_are_pointed_out() {
+        let mut summary = result(Verdict::complete(), Vec::new());
+        summary.errors_elsewhere = 2;
+        summary.first_error_elsewhere = Some(error("file:///repo/b.rs", 4, "mismatched types"));
+        let text = format_check_text(&summary, None);
+        assert!(
+            text.contains("[note: 2 errors in other files, first [error] "),
+            "{text}"
+        );
+        assert!(
+            text.contains("b.rs:5:1 (E0308) mismatched types]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn directory_is_complete_only_if_every_file_is() {
+        let clean = || Ok(result(Verdict::complete(), Vec::new()));
+        let target = directory(vec![unit("a.py", 1), unit("b.py", 1), unit("c.rs", 4)]);
+
+        let all = merge(&target, vec![clean(), clean(), clean()]).unwrap();
+        assert!(all.is_complete());
+        assert_eq!(
+            format_check_text(&all, None),
+            "No diagnostics.\n[status: complete | scope: 6 of 6 files in /repo]"
+        );
+
+        let broken = result(
+            Verdict::complete(),
+            vec![error("file:///repo/b.py", 1, "bad")],
+        );
+        let found = merge(&target, vec![clean(), Ok(broken), clean()]).unwrap();
+        assert!(found.is_complete());
+        assert_eq!((found.total_count, found.diagnostics.len()), (1, 1));
+
+        let loading = || Ok(result(Verdict::partial("loading"), Vec::new()));
+        let partial = merge(&target, vec![clean(), loading(), clean()]).unwrap();
+        assert_eq!(partial.status, CheckStatus::Partial);
+        assert_eq!(partial.scope.as_ref().unwrap().files_checked, 5);
+        assert_eq!(
+            partial.reason.as_deref(),
+            Some("1 file affected, first b.py: loading")
+        );
+
+        let stale = Ok(result(Verdict::stale("old"), Vec::new()));
+        let stale = merge(&target, vec![loading(), stale, clean()]).unwrap();
+        assert_eq!(stale.status, CheckStatus::Stale);
+
+        // The time was up before the last file.
+        let late = merge(&target, vec![clean(), clean()]).unwrap();
+        assert_eq!(late.status, CheckStatus::Partial);
+        assert_eq!(late.scope.as_ref().unwrap().files_checked, 2);
+    }
+
+    #[test]
+    fn failed_requests_never_make_a_directory_complete() {
+        let clean = || Ok(result(Verdict::complete(), Vec::new()));
+        let failure = || Err(FastLspError::Protocol("no server".to_string()));
+        let target = directory(vec![unit("a.py", 1), unit("b.go", 1)]);
+
+        let some = merge(&target, vec![clean(), failure()]).unwrap();
+        assert_eq!(some.status, CheckStatus::Partial);
+        assert!(some.reason.unwrap().contains("1 file could not be checked"));
+        assert!(merge(&target, vec![failure(), failure()]).is_err());
+
+        let unusable = || Ok(result(Verdict::unavailable("broken"), Vec::new()));
+        let none = merge(&target, vec![unusable(), unusable()]).unwrap();
+        assert_eq!(none.status, CheckStatus::Unavailable);
+        let half = merge(&target, vec![unusable(), clean()]).unwrap();
+        assert_eq!(half.status, CheckStatus::Partial);
+    }
+
+    #[test]
+    fn files_left_out_make_a_directory_partial() {
+        let clean = || Ok(result(Verdict::complete(), Vec::new()));
+        let mut target = directory(vec![unit("a.py", 1)]);
+        target.skipped_files = 2;
+        let skipped = merge(&target, vec![clean()]).unwrap();
+        assert_eq!(
+            format_check_text(&skipped, None),
+            "[status: partial | scope: 1 of 3 files in /repo | skipped 2 non-UTF-8/binary files]"
+        );
+        target.skipped_files = 0;
+        target.truncated = true;
+        let truncated = merge(&target, vec![clean()]).unwrap();
+        assert_eq!(truncated.status, CheckStatus::Partial);
+    }
+
+    #[test]
+    fn failure_is_reported_as_unavailable() {
+        let err = FastLspError::Protocol("boom".to_string());
+        let summary = failed_check(Some(Path::new("gone.rs")), &err);
+        assert_eq!(summary.status, CheckStatus::Unavailable);
+        assert!(summary.indexing);
         assert_eq!(
             format_check_text(&summary, None),
-            format!("[note: skipped 2 non-UTF-8/binary files]\n{INDEXING_WARNING}")
+            "[status: unavailable | scope: file gone.rs only | protocol error: boom]"
+        );
+    }
+
+    #[test]
+    fn long_socket_path_does_not_cut_off_the_way_to_change_it() {
+        let socket = Path::new("/run").join("d".repeat(MAX_REASON_CHARS));
+        let err = FastLspError::Daemon(DaemonError::SocketPathTooLong(socket));
+        let text = format_check_text(&failed_check(Some(Path::new("a.rs")), &err), None);
+        assert!(text.contains("too long"), "{text}");
+        assert!(
+            text.contains("set XDG_RUNTIME_DIR to a shorter directory"),
+            "{text}"
         );
     }
 }

@@ -21,12 +21,16 @@ use crate::install::{
     run_install_full, ClientTarget, InstallOptions, PrintConfigFormat,
 };
 use crate::ipc::ipc_endpoint_display;
+use crate::lsp::diagnostics::DiagnosticsSummary;
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
+use crate::lsp::verdict::CheckStatus;
 use crate::mcp::stdio::run_mcp_stdio;
 use crate::stats::{
     format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
 };
-use crate::tools::check::{execute_check_on, format_check_text, resolve_check_target};
+use crate::tools::check::{
+    execute_check_on, failed_check, format_check_text, resolve_check_target, CheckTarget,
+};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::hook::execute_hook;
 use crate::tools::impact::{
@@ -38,19 +42,19 @@ use crate::tools::{ToolBackend, INDEXING_WARNING};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 use crate::update::{is_newer, passive_latest_version, run_update};
 
-/// Exit code of commands whose result may be incomplete because the language server had not
-/// finished loading the project. Errors exit with 1 and invalid arguments with 2.
+/// Exit code of commands whose result may be incomplete, for example because the language server
+/// had not finished loading the project. Errors exit with 1 and invalid arguments with 2.
 pub const EXIT_INCOMPLETE: u8 = 3;
 
-/// Persistent, sub-50ms polyglot LSP daemon and MCP server.
+/// Language servers kept warm between calls, for coding agents (CLI and MCP server).
 #[derive(Debug, Parser)]
 #[command(
     name = "fastlsp",
     version,
     about,
     long_about = None,
-    after_help = "Exit codes: 0 success, 1 error, 2 invalid arguments, \
-                  3 incomplete result (language server still indexing)"
+    after_help = "Exit codes: 0 complete result (which may contain errors in your code), \
+                  1 failure, 2 invalid arguments, 3 incomplete result (partial or stale)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -71,7 +75,8 @@ pub enum Commands {
     /// Stop the background daemon (same as `daemon --stop`).
     Stop(StopArgs),
 
-    /// Retrieve prioritized diagnostics for a file or directory (capped to top 20).
+    /// Retrieve prioritized diagnostics for a file or directory (capped to top 20) and state
+    /// whether they are complete.
     Check(CheckArgs),
 
     /// Find all references to a symbol, counted per file with production code first.
@@ -83,7 +88,7 @@ pub enum Commands {
     /// List compact document symbols and line ranges for a file.
     Outline(OutlineArgs),
 
-    /// Post-edit hook emitting zero bytes on clean files or a compact error block.
+    /// Post-edit hook that states whether the file was checked and lists its errors.
     Hook(HookArgs),
 
     /// Diagnose installed language servers, IPC channel, and environment health.
@@ -340,7 +345,7 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Status(args) => handle_status(args.json).await,
         Commands::Stop(args) => handle_stop(args.json).await,
         Commands::Doctor(args) => handle_doctor(args).await,
-        Commands::Hook(args) => execute_hook(&args.file).await,
+        Commands::Hook(args) => return execute_hook(&args.file).await.map(CheckStatus::exit_code),
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
@@ -348,6 +353,16 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Update(args) => run_update(args.check).await,
     }?;
     Ok(ExitCode::SUCCESS)
+}
+
+impl CheckStatus {
+    fn exit_code(self) -> ExitCode {
+        match self {
+            Self::Complete => ExitCode::SUCCESS,
+            Self::Partial | Self::Stale => ExitCode::from(EXIT_INCOMPLETE),
+            Self::Unavailable => ExitCode::FAILURE,
+        }
+    }
 }
 
 /// Prints the result of a tool and returns the matching exit code.
@@ -536,21 +551,41 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
 async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let target = resolve_check_target(args.path.as_deref())?;
-    let summary = execute_check_on(&backend, &target).await?;
-    let output = if args.json {
-        serde_json::to_string_pretty(&summary)?
-    } else {
+    let render = |summary: &DiagnosticsSummary| -> Result<String> {
+        if args.json {
+            return Ok(serde_json::to_string_pretty(summary)?);
+        }
         let cwd = std::env::current_dir().ok();
-        format_check_text(&summary, cwd.as_deref())
+        Ok(format_check_text(summary, cwd.as_deref()))
     };
-    record_tool_invocation(
-        "check",
-        Some(&target.file),
-        started.elapsed(),
-        output.len() as u64 + 1,
-    );
-    Ok(print_result(&output, args.json, summary.indexing))
+    let (target, summary) = match run_check(&backend, args.path.as_deref()).await {
+        Ok(checked) => checked,
+        Err(err) => {
+            // The caller may only look at the output, which has to tell this from a result.
+            println!("{}", render(&failed_check(args.path.as_deref(), &err))?);
+            return Err(err);
+        }
+    };
+    let output = render(&summary)?;
+    println!("{output}");
+    if summary.status != CheckStatus::Unavailable {
+        record_tool_invocation(
+            "check",
+            Some(target.representative()),
+            started.elapsed(),
+            output.len() as u64 + 1,
+        );
+    }
+    Ok(summary.status.exit_code())
+}
+
+async fn run_check(
+    backend: &ToolBackend,
+    path: Option<&std::path::Path>,
+) -> Result<(CheckTarget, DiagnosticsSummary)> {
+    let target = resolve_check_target(path)?;
+    let summary = execute_check_on(backend, &target).await?;
+    Ok((target, summary))
 }
 
 async fn handle_impact(args: ImpactArgs) -> Result<ExitCode> {

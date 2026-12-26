@@ -17,13 +17,13 @@ fastlsp is one Rust binary that keeps language servers running between calls. It
 | `src/daemon/root.rs` | Languages, project roots, path confinement |
 | `src/daemon/sync.rs` | Open documents and file watching |
 | `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes (`windows.rs`), process trees (`processes.rs`) |
-| `src/lsp/` | LSP client, diagnostics store, readiness, symbol lookup (`fuzzy.rs`) |
+| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), Rust compiler runs (`compiler.rs`), symbol lookup (`fuzzy.rs`) |
 | `src/stats/`, `src/ui/`, `src/bench/` | Local statistics, dashboard, `fastlsp bench` |
 | `src/install/`, `src/update.rs` | MCP client setup, self-update |
 | `src/error.rs` | `FastLspError` and `DaemonError` |
 | `tests/` | End-to-end suites; `tests/support/` contains a scripted language server |
 | `docs/` | User documentation: configuration, security model, benchmarks |
-| `scripts/` | `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
+| `scripts/` | `truth-harness.mjs`, `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
 | `build.rs` | Embeds `assets/fastlsp.ico` into Windows binaries |
 
 ## Commands
@@ -36,6 +36,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --lib fuzzy                       # one module
 cargo test --test phase2_sessions_and_ipc    # one suite
+node scripts/truth-harness.mjs               # compares check and hook with cargo, tsc and pyright
 cargo deny check                             # needs: cargo install cargo-deny --locked
 cargo package --list --allow-dirty           # files that go into the crate
 bash .github/scripts/check-hygiene.sh        # looks at tracked files and commit messages
@@ -74,7 +75,7 @@ Do not break these without discussing it in an issue first.
 4. **`stdout` belongs to the payload.** The daemon and the MCP server never print. They use `FileLogger`.
 5. **The MCP schema stays small.** Every client pays for it. `MAX_MCP_SCHEMA_CHARS` (1,600) and `MAX_MCP_SCHEMA_TOKENS` (400) in `src/mcp/stdio.rs` are enforced by tests.
 6. **Repositories are untrusted.** A `fastlsp.toml` cannot name a command that the user has not allowlisted, and requested paths cannot leave the workspace. See [docs/SECURITY.md](docs/SECURITY.md).
-7. **Incomplete results say so.** While a server is loading, output ends with a warning, JSON has `"indexing": true` and the CLI exits with code 3.
+7. **Incomplete results say so.** Every result of `check` and `hook` states `complete`, `partial`, `stale` or `unavailable` and its scope. Only `complete` may be called clean. The CLI exits with 0, 3, 3 and 1. The other tools end with a warning while a server is loading and exit with 3. JSON has `"indexing": true` for everything incomplete.
 8. **No telemetry, and no network access from the tools.** Only `update`, `doctor` and `ui` contact GitHub.
 9. **Mixed versions keep working.** Bump `PROTOCOL_VERSION` in `src/lib.rs` for incompatible IPC changes. New optional fields need `#[serde(default)]`.
 
@@ -93,6 +94,7 @@ Do not break these without discussing it in an issue first.
 - [ ] One concern, with a [Conventional Commits](https://www.conventionalcommits.org/) message in English
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` pass
 - [ ] Tests cover the new behavior or the fixed bug
+- [ ] `scripts/truth-harness.mjs` finds no false clean if diagnostics or synchronization changed
 - [ ] Platform-specific code is linted for the other platforms
 - [ ] `CHANGELOG.md` has an entry under `[Unreleased]` if users notice the change
 - [ ] `README.md`, `docs/` and `skills/fastlsp/SKILL.md` match changed flags or output

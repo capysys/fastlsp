@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fastlsp::daemon::logger::FileLogger;
@@ -372,6 +372,13 @@ impl Cli {
         self.command(args).output().expect("run fastlsp")
     }
 
+    /// Checks with a server that only pushes, which cannot tell that a report is the last one.
+    #[track_caller]
+    pub fn expect_partial_check(&self, file: &str) {
+        let check = self.run(&["check", file]);
+        assert_eq!(check.status.code(), Some(3), "{check:?}");
+    }
+
     pub fn status(&self) -> Value {
         let out = self.run(&["daemon", "--status", "--json"]);
         serde_json::from_slice(&out.stdout).expect("status JSON")
@@ -585,16 +592,27 @@ pub mod fake_server {
                             | "refreshes"
                             | "refreshes-in-flight"
                             | "rechecks"
+                            | "analyzes-text"
+                            | "compiles"
                     );
+                    let name = match self.behavior.as_str() {
+                        "compiles" => "rust-analyzer",
+                        _ => "fake-server",
+                    };
                     respond(
                         id,
-                        json!({ "capabilities": {
-                            "textDocumentSync": 1,
-                            "diagnosticProvider": pull.then(|| json!({
-                                "interFileDependencies": true,
-                                "workspaceDiagnostics": false
-                            }))
-                        }}),
+                        json!({
+                            "serverInfo": { "name": name },
+                            "capabilities": {
+                                "textDocumentSync": 1,
+                                "executeCommandProvider": (self.behavior == "reads-once")
+                                    .then(|| json!({ "commands": ["typescript.tsserverRequest"] })),
+                                "diagnosticProvider": pull.then(|| json!({
+                                    "interFileDependencies": true,
+                                    "workspaceDiagnostics": false
+                                }))
+                            }
+                        }),
                     );
                 }
                 "initialized" if self.behavior == "asks-configuration" => send(&json!({
@@ -607,9 +625,27 @@ pub mod fake_server {
                         { "section": "unknown" }
                     ]}
                 })),
+                "initialized" if self.behavior == "compiles" => {
+                    let broken = self.state.join("broken-project").exists();
+                    let status = if broken {
+                        json!({
+                            "health": "error",
+                            "quiescent": true,
+                            "message": "failed to load manifest"
+                        })
+                    } else {
+                        json!({ "health": "ok", "quiescent": true })
+                    };
+                    notify("experimental/serverStatus", status);
+                }
                 "initialized" => self.start_loading(),
+                "rust-analyzer/runFlycheck" => self.run_compiler(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
                     self.report(uri, version);
+                }
+                "workspace/executeCommand" => {
+                    let body = self.answer_tsserver_request(&message["params"]["arguments"]);
+                    respond(id, json!({ "body": body }));
                 }
                 "textDocument/diagnostic" if self.behavior == "rejects-pull" => send(&json!({
                     "jsonrpc": "2.0",
@@ -663,6 +699,23 @@ pub mod fake_server {
                     }
                     respond(id, json!({ "kind": "full", "items": [] }));
                 }
+                "textDocument/diagnostic" if self.behavior == "analyzes-text" => {
+                    let (_, name) = uri.rsplit_once('/').expect("document URI");
+                    let items: Vec<Value> = self
+                        .errors()
+                        .into_iter()
+                        .filter(|(file, _)| file == name)
+                        .map(|(_, message)| diagnostic(&message))
+                        .collect();
+                    respond(id, json!({ "kind": "full", "items": items }));
+                }
+                // The own analysis knows nothing of what only the compiler finds.
+                "textDocument/diagnostic" if self.behavior == "compiles" => {
+                    let mut hint = diagnostic("code is inactive due to #[cfg] directives");
+                    hint["severity"] = json!(4);
+                    hint["code"] = json!("inactive-code");
+                    respond(id, json!({ "kind": "full", "items": [hint] }));
+                }
                 "textDocument/diagnostic" => {
                     respond(id, json!({ "kind": "full", "items": [] }));
                 }
@@ -699,9 +752,113 @@ pub mod fake_server {
                     self.await_signal("finish-symbols");
                     respond(id, json!([]));
                 }
+                "$/fastlsp/barrier" if self.behavior == "compiles" => {
+                    let request =
+                        format!("Request {{ id: RequestId(I32({id})), method: {method:?}");
+                    write_log(&self.state, format!("ERROR unknown request: {request}"));
+                    respond(id, Value::Null);
+                }
                 _ if !id.is_null() => respond(id, Value::Null),
                 _ => {}
             }
+        }
+
+        /// Like `tsserver` when its file watchers miss a change: goes on with the content of
+        /// `rates.ts` that it read first, until it is asked to read the file again. An error in
+        /// there is one of every file.
+        fn answer_tsserver_request(&self, arguments: &Value) -> Value {
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let known = self.state.join("known-rates");
+            let request = arguments[0].as_str().unwrap_or_default();
+            let file = arguments[1]["file"].as_str().unwrap_or_default();
+            if !known.exists() || (request == "reload" && file.ends_with("/rates.ts")) {
+                fs::copy(root.join("rates.ts"), &known).expect("read rates.ts");
+            }
+            let text = fs::read_to_string(&known).expect("known content");
+            match request {
+                "projectInfo" => json!({ "languageServiceDisabled": false }),
+                "reload" => json!({ "reloadFinished": true }),
+                "semanticDiagnosticsSync" if text.contains("broken") => json!([{
+                    "start": { "line": 1, "offset": 1 },
+                    "end": { "line": 1, "offset": 2 },
+                    "category": "error",
+                    "text": "rates.ts is broken"
+                }]),
+                _ => json!([]),
+            }
+        }
+
+        /// The files in the workspace that contain the word `broken`, and what is wrong.
+        fn errors(&self) -> Vec<(String, String)> {
+            let broken = self.files_with("broken").into_iter();
+            broken
+                .map(|name| (name.clone(), format!("{name} is broken")))
+                .collect()
+        }
+
+        /// The source files directly in the workspace that contain `word`.
+        fn files_with(&self, word: &str) -> Vec<String> {
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let mut found: Vec<_> = fs::read_dir(root)
+                .expect("list workspace")
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let name = entry.file_name().into_string().ok()?;
+                    let text = fs::read_to_string(entry.path()).ok()?;
+                    let is_source = name.ends_with(".rs") || name.ends_with(".ts");
+                    (is_source && text.contains(word)).then_some(name)
+                })
+                .collect();
+            found.sort();
+            found
+        }
+
+        /// Reads the files like a compiler started now would, and reports a while later. The
+        /// test can keep it from finishing with `hold-compiler`.
+        ///
+        /// What the compiler says about files with the word `unlocated` is only in the log. This
+        /// arrives long after the end of the run with `late-log`, and never with `no-log`. With
+        /// `silent-run`, it starts with a run that is not announced.
+        fn run_compiler(&self) {
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let root = fastlsp::lsp::uri::path_to_uri(root).expect("workspace URI");
+            let errors = self.errors();
+            let held = self.state.join("hold-compiler").exists();
+            let started = "did restart flycheck origin=Cargo".to_string();
+            let finished = "flycheck finished flycheck_id=0".to_string();
+            let mut log = Vec::new();
+            if fs::remove_file(self.state.join("silent-run")).is_ok() {
+                log.extend([started.clone(), finished.clone()]);
+            }
+            log.push(started);
+            log.extend(self.files_with("unlocated").iter().map(|name| {
+                format!("diagnostic received flycheck_id=0 {name} is unlocated package_id=\"demo\"")
+            }));
+            log.push(finished);
+            let state = self.state.clone();
+            compiler_progress("begin");
+            std::thread::spawn(move || {
+                std::thread::sleep(PUSH_DELAY);
+                if held {
+                    return;
+                }
+                for name in ["lib.rs", "caller.rs"] {
+                    let found: Vec<Value> = errors
+                        .iter()
+                        .filter(|(file, _)| file == name)
+                        .map(|(_, message)| diagnostic(message))
+                        .collect();
+                    let uri = format!("{}/{name}", root.trim_end_matches('/'));
+                    notify(
+                        "textDocument/publishDiagnostics",
+                        json!({ "uri": uri, "diagnostics": found }),
+                    );
+                }
+                for line in &log {
+                    write_log(&state, format!("DEBUG {line}"));
+                }
+                compiler_progress("end");
+            });
         }
 
         /// Whether the server knows only part of the project until it has loaded it.
@@ -775,9 +932,14 @@ pub mod fake_server {
         fn report(&self, uri: &str, version: Option<i64>) {
             let (folder, name) = uri.rsplit_once('/').expect("document URI");
             match self.behavior.as_str() {
-                "indexing" | "refreshes" | "refreshes-in-flight" => {}
+                "indexing" | "refreshes" | "refreshes-in-flight" | "analyzes-text" | "compiles" => {
+                }
                 // Like a server that has not got to the file yet.
                 "loads" => {}
+                "reads-once" => notify(
+                    "textDocument/publishDiagnostics",
+                    json!({ "uri": uri, "diagnostics": [] }),
+                ),
                 "hybrid" => {
                     publish(uri, None, "borrow of moved value");
                     publish(&format!("{folder}/sibling.ts"), None, "sibling error");
@@ -834,6 +996,38 @@ pub mod fake_server {
         notify(
             "$/progress",
             json!({ "token": "index", "value": { "kind": kind, "title": "Indexing" } }),
+        );
+    }
+
+    /// Logs like `rust-analyzer`, always in this order. Every line is late with `late-log`, and
+    /// none appears with `no-log`.
+    fn write_log(state: &Path, line: String) {
+        static LINES: OnceLock<mpsc::Sender<(Instant, String)>> = OnceLock::new();
+        if state.join("no-log").exists() {
+            return;
+        }
+        let lines = LINES.get_or_init(|| {
+            let (lines, queue) = mpsc::channel::<(Instant, String)>();
+            std::thread::spawn(move || {
+                for (due, line) in queue {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    eprintln!("{line}");
+                }
+            });
+            lines
+        });
+        let late = state.join("late-log").exists();
+        let delay = if late { 3 * PUSH_DELAY } else { Duration::ZERO };
+        lines.send((Instant::now() + delay, line)).expect("log");
+    }
+
+    fn compiler_progress(kind: &str) {
+        notify(
+            "$/progress",
+            json!({
+                "token": "rust-analyzer/flycheck/0",
+                "value": { "kind": kind, "title": "cargo check" }
+            }),
         );
     }
 

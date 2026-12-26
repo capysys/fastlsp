@@ -61,7 +61,17 @@ fastlsp install --client claude --uninstall --with-rules
 fastlsp hook --file src/lib.rs
 ```
 
-The hook prints a compact `[fastlsp]` block when the file has errors. It prints nothing and exits with code 0 when the file has no errors, is not a supported source file, or has no language server installed. It also stays silent while the server is still indexing, and records that in the log. `fastlsp check <file>` reports it explicitly.
+The hook always prints one line with its status, followed by the errors of the file:
+
+```text
+[fastlsp] complete: no errors in src/lib.rs (only this file)
+[fastlsp] complete: 1 error in src/lib.rs (only this file)
+  L6:5 expected String, found u32
+[fastlsp] partial: no verdict on src/lib.rs (only this file): rust-analyzer is still loading the project
+[fastlsp] unavailable: notes.txt was not checked: unsupported language for path: notes.txt
+```
+
+It exits with 0 for `complete`, even if there are errors, with 3 for `partial` and `stale`, and with 1 for `unavailable`. That includes files in unsupported languages, so limit the hook to source files if your client treats code 1 as a failure. Up to 0.7.1, the hook printed nothing and exited with 0 in all of these cases except errors.
 
 ## Language servers
 
@@ -80,7 +90,7 @@ fastlsp looks for a server in this order:
 
 A server in the project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where.
 
-Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits.
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
 
 ### Global configuration
 
@@ -146,13 +156,34 @@ fastlsp stop             # or: fastlsp daemon --stop
 
 `fastlsp status` lists the warm language servers with the memory they use, including their child processes.
 
-`fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For a directory, it reports only files inside the workspace. Source files that are not UTF-8 text are skipped, and a note such as `[note: skipped 2 non-UTF-8/binary files]` counts those among the first 200 source files. Checking such a file by itself is an error.
+`fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, it waits for a run of `cargo check` that began after the call, up to the limit for loading a project.
+
+For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace. If files are left out, for example because they are not UTF-8 text, the result is `partial` and says why. Checking such a file by itself is an error.
+
+### Status of a check
+
+Every result of `check` ends with its status and scope, such as `[status: partial | scope: 41 of 43 files in src | skipped 2 non-UTF-8/binary files]`. With `--json`, they are in `status`, `reason` and `scope`.
+
+| Status | Meaning | Exit code |
+| --- | --- | ---: |
+| `complete` | The whole scope was checked in its current state. Without errors, it is clean. | 0 |
+| `partial` | Some of the scope was not checked, or not to the end | 3 |
+| `stale` | The result may describe an earlier state of the files | 3 |
+| `unavailable` | Nothing was checked | 1 |
+
+Other reasons for `partial`:
+
+- The configuration is broken, for example `tsconfig.json` extends a file that does not exist. The language servers fall back to defaults that hide errors.
+- A Rust file has no errors, but other files of the workspace do. The compiler may have stopped before it got to the file.
+- The file is not part of any crate.
+- The log of `rust-analyzer` does not tell whether the compiler reported errors without a location.
+- The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 
 ### Loading a project
 
 A language server that was just started knows only part of the project, so the first requests wait until it has loaded everything they depend on: up to 30 seconds for Rust, 20 for Go and 15 for TypeScript, JavaScript and Python. Set `FASTLSP_INDEXING_TIMEOUT_SECS` (1 to 600) in the environment of the process that starts the daemon to change the limit for all languages. Requests to a loaded server do not wait.
 
-If the limit passes, `check`, `impact`, `context` and `outline` return what the server knows so far, followed by:
+If the limit passes, the result of `check` is `partial`. `impact`, `context` and `outline` return what the server knows so far, followed by:
 
 ```text
 [warning: language server still indexing — results may be incomplete; retry in a moment]
@@ -162,10 +193,10 @@ With `--json`, the result contains `"indexing": true` and the warning goes to st
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Complete result, even if it is empty |
-| 1 | Error |
+| 0 | Complete result, even if it is empty or lists errors |
+| 1 | Error, or a check that is `unavailable` |
 | 2 | Invalid arguments |
-| 3 | Incomplete result, because the server is still indexing |
+| 3 | Incomplete result: a `partial` or `stale` check, or a server that is still indexing |
 
 On Linux and macOS, the daemon runs in its own session and shuts down cleanly on `SIGTERM`, `SIGINT` and `SIGHUP`.
 

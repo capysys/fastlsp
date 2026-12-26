@@ -9,7 +9,7 @@
 
 # fastlsp
 
-Keeps your language servers warm, so AI coding agents and editors get compiler-accurate answers without a cold start on every call.
+Keeps your language servers warm, so AI coding agents and editors get diagnostics, references and types without a cold start on every call.
 
 One Rust binary: a background LSP daemon, an MCP server with four tools, and a CLI. It works with TypeScript, JavaScript, Python, Rust and Go through the language servers you already have installed.
 
@@ -56,9 +56,9 @@ No configuration file is needed.
 | Repeat TypeScript check, `colinhacks/zod` | 11.67 s (whole project) | **84.1 ms** (one file) | **138.8× faster** | 0.1.0, Linux |
 
 - **Check:** `pyright fastapi` checks the whole package, `fastlsp check fastapi/applications.py` checks the edited file through a warm daemon. The difference is 8.90 s. Measured again with 0.7.0, the medians are 8.88 s and 1.69 s. On hono the baseline is `tsc --noEmit -p tsconfig.build.json`.
-- **Rust:** an incremental `cargo check` is faster than fastlsp after an edit, 1.61 s against 2.38 s in this repository. Use fastlsp there for references, types and outlines.
+- **Rust:** an incremental `cargo check` is faster than fastlsp after an edit, 1.61 s against 2.38 s in this repository with 0.7.0. Since 0.7.2, `fastlsp check` waits for a compiler run on every call, also on an unchanged file. Use fastlsp there for references, types and outlines.
 - **References:** `git grep -nw match -- src` against `fastlsp impact src/router.ts match --summary-only`, at commit `4e045df`. fastlsp returns 16 exact references across 12 files, with no `--line` needed.
-- **Repeat check:** `tsc --noEmit` against `fastlsp check` on an unchanged file through a warm daemon. The same check on a Rust file in this repository took 20.5 ms on Windows 11 with 0.1.0.
+- **Repeat check:** `tsc --noEmit` against `fastlsp check` on an unchanged file through a warm daemon.
 - **MCP schema:** 1,475 characters for all four tools, about 369 tokens.
 - **Daemon status:** 18.7 ms with 0.7.0 on Windows 11. This is `fastlsp daemon --status`, median of 31 runs with process start included. It measures the daemon answering, not a project check.
 - **Binary:** 1,743,360 bytes on Windows x64 (~1.7 MB). The test suite has 275 passing tests.
@@ -84,7 +84,7 @@ fastlsp works with any MCP client that supports stdio. Add it to the client's co
 
 | Tool | Returns |
 | --- | --- |
-| `check` | Diagnostics for a file or directory, errors first, up to 20 |
+| `check` | Diagnostics for a file or directory, errors first, up to 20, and whether the result is complete |
 | `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
 | `context` | Type signature, documentation and definition of a symbol |
 | `outline` | Symbols in a file with their line ranges |
@@ -105,11 +105,27 @@ fastlsp outline src/router.ts
 | `fastlsp doctor` | Show detected language servers and daemon health |
 | `fastlsp status` | Show the running daemon, its language servers and their memory use |
 | `fastlsp stop` | Stop the daemon |
-| `fastlsp hook --file <path>` | Post-edit check, silent unless the file has errors |
+| `fastlsp hook --file <path>` | Post-edit check, states its status and lists errors |
 | `fastlsp bench` | Compare your own checker with a warm daemon |
 | `fastlsp stats` | Time and token totals in the terminal |
 | `fastlsp ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
 | `fastlsp update` | Install the latest release, or only look for one with `--check` |
+
+### What a result covers
+
+Every answer of `check` and `hook` states its status and scope. Only `complete` without errors means clean, and only for the scope it names:
+
+```text
+No diagnostics.
+[status: complete | scope: file src/router.ts only]
+```
+
+| Status | Meaning | Exit code |
+| --- | --- | ---: |
+| `complete` | The whole scope was checked in its current state. It may still list errors. | 0 |
+| `partial` | Some of the scope was not checked, or not to the end | 3 |
+| `stale` | The result may describe an earlier state of the files | 3 |
+| `unavailable` | Nothing was checked, for example because no language server is installed | 1 |
 
 There is no telemetry. Calls are recorded locally in JSON, and the dashboard binds only to `127.0.0.1`. `doctor` and `ui` look for a new release at most once a day; set `FASTLSP_NO_UPDATE_CHECK=1` to turn that off.
 
@@ -128,6 +144,7 @@ fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your 
 
 - **It needs an installed language server.** fastlsp has no parser or type checker of its own.
 - **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`FASTLSP_MAX_SERVERS`), and idle ones exit after 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`).
+- **A file is not the project.** `check` on a file says nothing about the files that use it. Check a directory, or run the project's own checker and tests before you finish.
 - **It is read-only.** fastlsp reports and does not rewrite code.
 
 ## Documentation

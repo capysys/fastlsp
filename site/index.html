@@ -382,11 +382,10 @@ footer { border-top: 1px solid var(--line); }
     <table class="facts">
       <caption class="sr">Discovery and warm latency</caption>
       <tr><th scope="row"><code>fastlsp doctor</code></th><td><code>pyright-langserver</code>, <code>typescript-language-server</code>, <code>rust-analyzer</code></td><td>No config</td></tr>
-      <tr class="us"><th scope="row"><code>fastlsp check</code>, Rust file</th><td>Warm repeat check, Windows 11</td><td>20.5 ms</td></tr>
       <tr class="us"><th scope="row"><code>fastlsp check</code>, TypeScript file</th><td>Warm repeat check on <code>colinhacks/zod</code>, Linux</td><td>84.1 ms</td></tr>
       <tr class="us"><th scope="row"><code>fastlsp daemon <span class="nb">--status</span></code></th><td>Daemon round trip, median of 31 runs</td><td>18.7 ms</td></tr>
     </table>
-    <p class="note">"&lt; 50 ms warm" in the clip is the daemon answering a status call: 18.7 ms with fastlsp 0.7.0, process start included. A check takes as long as the language server behind it. The two check times are medians for an unchanged file, measured with fastlsp 0.1.0: 20.5 ms on this repository and 84.1 ms on zod.</p>
+    <p class="note">"&lt; 50 ms warm" in the clip is the daemon answering a status call: 18.7 ms with fastlsp 0.7.0, process start included. A check takes as long as the language server behind it. The check time is a median for an unchanged file, measured with fastlsp 0.1.0. Rust checks take longer, because each one waits for the compiler.</p>
   </div>
 </section>
 
@@ -492,7 +491,7 @@ fastlsp outline src/router.ts</pre>
         <h3>Other commands</h3>
         <table class="list">
           <tr><th scope="row"><code>doctor</code></th><td>Show detected servers and daemon health</td></tr>
-          <tr><th scope="row"><code>hook <span class="nb">--file</span> &lt;path&gt;</code></th><td>Post-edit check, silent unless the file has errors</td></tr>
+          <tr><th scope="row"><code>hook <span class="nb">--file</span> &lt;path&gt;</code></th><td>Post-edit check, states its status and lists errors</td></tr>
           <tr><th scope="row"><code>bench</code></th><td>Compare your own checker with a warm daemon</td></tr>
           <tr><th scope="row"><code>stats</code></th><td>Time and token totals, stored locally</td></tr>
           <tr><th scope="row"><code>ui</code></th><td>The same totals in a dashboard on 127.0.0.1:4747</td></tr>

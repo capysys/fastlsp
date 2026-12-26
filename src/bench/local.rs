@@ -115,11 +115,11 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
             if let Some(file) = &repo.target_file {
                 let backend = ToolBackend::cli();
                 // Prime daemon & LSP so subsequent measurements reflect warm latency.
-                if execute_check(&backend, Some(file)).await.is_ok() {
+                if is_checked(&backend, file).await {
                     let mut samples = Vec::with_capacity(WARM_ITERATIONS);
                     for _ in 0..WARM_ITERATIONS {
                         let t0 = Instant::now();
-                        if execute_check(&backend, Some(file)).await.is_ok() {
+                        if is_checked(&backend, file).await {
                             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
                         }
                     }
@@ -546,6 +546,13 @@ fn median_f64(values: &mut [f64]) -> Option<f64> {
 
 fn bytes_to_mb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// Only a complete result took the time that is to be measured.
+async fn is_checked(backend: &ToolBackend, file: &Path) -> bool {
+    execute_check(backend, Some(file))
+        .await
+        .is_ok_and(|summary| summary.is_complete())
 }
 
 #[cfg(test)]
