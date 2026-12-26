@@ -430,6 +430,7 @@ fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::DaemonError;
     use crate::lsp::diagnostics::DiagnosticSeverity;
     use crate::lsp::encoding::{Position, Range};
 
@@ -633,6 +634,18 @@ mod tests {
         assert_eq!(
             format_check_text(&summary, None),
             "[status: unavailable | scope: file gone.rs only | protocol error: boom]"
+        );
+    }
+
+    #[test]
+    fn long_socket_path_does_not_cut_off_the_way_to_change_it() {
+        let socket = Path::new("/run").join("d".repeat(MAX_REASON_CHARS));
+        let err = FastLspError::Daemon(DaemonError::SocketPathTooLong(socket));
+        let text = format_check_text(&failed_check(Some(Path::new("a.rs")), &err), None);
+        assert!(text.contains("too long"), "{text}");
+        assert!(
+            text.contains("set XDG_RUNTIME_DIR to a shorter directory"),
+            "{text}"
         );
     }
 }
