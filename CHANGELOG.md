@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-26
+
+`check` and `hook` now say how far a result can be relied on. `scripts/truth-harness.mjs` found no false clean, no missed error and no false alarm in 300 runs on broken code and 300 on working code for each of Rust, TypeScript and Python, on Windows 11 and on macOS 26.6.2 (arm64). Its regressions pass on both systems, and CI passes on Linux, macOS, Windows x64 and Windows arm64. The harness does not cover Go.
+
 ### Added
 
 - Every result of `check` and `hook` states its status, `complete`, `partial`, `stale` or `unavailable`, and the scope it covers. Only `complete` is ever called clean. JSON output has the fields `status`, `reason` and `scope`.
