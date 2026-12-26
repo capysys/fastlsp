@@ -67,7 +67,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
-object = { version = "0.36.7", default-features = false, features = ["write_std", "coff"] }
+object = { version = "0.41.1", default-features = false, features = ["write_std", "coff"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
