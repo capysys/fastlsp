@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::daemon::files::read_text_within;
-use crate::daemon::root::Language;
+use crate::daemon::root::{is_file_on_disk, Language};
 
 const DEFAULT_CONFIG: &str = "tsconfig.json";
 
@@ -30,7 +30,7 @@ pub fn split_project_note(file: &Path, workspace_root: &Path) -> Option<String> 
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(workspace_root))
-        .find(|dir| dir.join(DEFAULT_CONFIG).is_file())?;
+        .find(|dir| is_file_on_disk(&dir.join(DEFAULT_CONFIG)))?;
     let configs = secondary_configs(project, workspace_root);
     if configs.is_empty() {
         return None;

@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 use crate::daemon::files::read_text_within;
 use crate::daemon::logger::FileLogger;
 use crate::daemon::registry::ResolvedServer;
-use crate::daemon::root::Language;
+use crate::daemon::root::{leads_off_disk, Language};
 use crate::daemon::sync::FileChangeType;
 use crate::daemon::trust::WithheldTools;
 use crate::error::{DaemonError, FastLspError, Result};
@@ -1263,6 +1263,11 @@ impl LspClient {
             json!({ "file": file, "needFileNameList": false }),
         )
         .await?;
+        // A configuration can extend a file on another machine.
+        let is_file = |name: &str| {
+            let path = Path::new(name);
+            !leads_off_disk(path, &self.diagnostics_root) && path.is_file()
+        };
         let project = &project["body"];
         if project["languageServiceDisabled"] == true {
             return Ok(Some(
@@ -1272,7 +1277,7 @@ impl LspClient {
         // Files outside of every project have made-up names of projects.
         let Some(config) = project["configFileName"]
             .as_str()
-            .filter(|name| Path::new(name).is_file())
+            .filter(|name| is_file(name))
         else {
             return Ok(None);
         };
@@ -1303,7 +1308,7 @@ impl LspClient {
         for name in &configs {
             let short = name.rsplit('/').next().unwrap_or(name);
             // tsserver keeps this one to itself, because it belongs to no file.
-            if !Path::new(name).is_file() {
+            if !is_file(name) {
                 return Ok(Some(format!("cannot read {short}, which tsconfig extends")));
             }
             let problems = ask(

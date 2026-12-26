@@ -35,6 +35,19 @@ const TESTS: &[(&str, fn())] = &[
         trusted_workspaces_use_their_own_tools,
     ),
     (
+        "workspaces_cannot_provide_the_configuration_of_the_user",
+        workspaces_cannot_provide_the_configuration_of_the_user,
+    ),
+    (
+        "libraries_of_the_workspace_are_not_loaded",
+        libraries_of_the_workspace_are_not_loaded,
+    ),
+    #[cfg(windows)]
+    (
+        "binaries_named_by_a_repository_are_not_opened",
+        binaries_named_by_a_repository_are_not_opened,
+    ),
+    (
         "results_without_the_tools_of_the_project_are_not_complete",
         results_without_the_tools_of_the_project_are_not_complete,
     ),
@@ -203,6 +216,84 @@ fn trusted_workspaces_use_their_own_tools() {
         });
         let responses = workspace.state("responses");
         assert_eq!(responses, format!("[{{}},{trusted},null]\n"));
+    }
+}
+
+/// Containers and sandboxes may have no home directory.
+fn workspaces_cannot_provide_the_configuration_of_the_user() {
+    let workspace = Workspace::new("echo");
+    let trace = workspace.outside("was-run");
+    let bin = workspace.root().join("node_modules/.bin");
+    install_server(&bin, "vtsls", Some(&trace));
+    workspace.write("main.ts", "shared = 1;\n");
+    let trust = format!(
+        "[security]\ntrusted_workspaces = ['{}']\n",
+        fastlsp::lsp::uri::display_path(workspace.root())
+    );
+    workspace.write("fastlsp-config.toml", &trust);
+    fs::create_dir(workspace.root().join("fastlsp")).expect("create dir");
+    workspace.write("fastlsp/config.toml", &trust);
+    for relative in [None, Some(".")] {
+        let cli = Cli::new(&workspace);
+        let mut check = cli.command(&["check", "main.ts"]);
+        for name in ["APPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME"] {
+            check.env_remove(name);
+            if let Some(dir) = relative {
+                check.env(name, dir);
+            }
+        }
+        let output = check.output().expect("run fastlsp");
+        assert!(!trace.exists(), "{relative:?}: {output:?}");
+        assert!(text(&output).contains("main.ts"), "{output:?}");
+    }
+}
+
+/// Asking `rust-analyzer` for its version runs it as well.
+fn libraries_of_the_workspace_are_not_loaded() {
+    let (workspace, tools) = Workspace::rust("echo");
+    workspace.write("lib.rs", "fn shared() {}\n");
+    let library = workspace.root().join("lib");
+    fs::create_dir(&library).expect("create lib");
+    let dump = workspace.outside("probe-environment");
+    let own_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(tools).chain(std::env::split_paths(&own_path));
+    let cli = Cli::new(&workspace);
+    let mut check = cli.command(&["check", "lib.rs"]);
+    check
+        .env("PATH", std::env::join_paths(path).expect("join PATH"))
+        .env("FASTLSP_TEST_DUMP", &dump);
+    for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV"] {
+        check.env(name, &library);
+    }
+    let output = check.output().expect("run fastlsp");
+    let environment = fs::read_to_string(&dump).expect("rust-analyzer was asked");
+    for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV"] {
+        assert!(!environment.contains(name), "{name}: {output:?}");
+    }
+}
+
+#[cfg(windows)]
+fn binaries_named_by_a_repository_are_not_opened() {
+    let workspace = Workspace::new("echo");
+    workspace.write("main.ts", "shared = 1;\n");
+    let cli = Cli::new(&workspace);
+    let pipe = Pipe::new("binary");
+    for allowlist in ["", "allowlisted_binaries = ['C:\\tools\\lsp.exe']\n"] {
+        cli.configure(&format!("[security]\n{allowlist}"));
+        for prefix in PIPE_PREFIXES {
+            let path = pipe.path(prefix);
+            for config in [
+                format!("binary = '{path}'\n"),
+                format!("[servers.typescript]\ncommand = '{path}'\n"),
+            ] {
+                workspace.write("fastlsp.toml", &config);
+                let output = cli.run(&["check", "main.ts"]);
+                assert!(!pipe.was_opened(), "{path} was opened: {output:?}");
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let text = text(&output);
+                assert!(text.contains("is not allowlisted"), "{text}");
+            }
+        }
     }
 }
 
@@ -467,34 +558,61 @@ fn links_out_of_the_workspace_are_rejected() {
 /// Opening a path on another machine already tells it who the user is. A pipe stands in for the
 /// other machine, because it notices every attempt to open it.
 #[cfg(windows)]
-fn network_and_device_paths_are_never_opened() {
-    use std::time::Duration;
-    use tokio::net::windows::named_pipe::ServerOptions;
+struct Pipe {
+    name: String,
+    runtime: tokio::runtime::Runtime,
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+}
 
-    let workspace = Workspace::new("echo");
-    workspace.write("main.ts", "shared = 1;\n");
-    let cli = Cli::new(&workspace);
-    let runtime = tokio::runtime::Runtime::new().expect("build runtime");
-    for (index, prefix) in [
-        r"\\.\pipe",
-        r"\\localhost\pipe",
-        r"\\?\UNC\localhost\pipe",
-        "//localhost/pipe",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let name = format!("fastlsp-security-{}-{index}.ts", std::process::id());
+/// Ways to write the directory of a pipe.
+#[cfg(windows)]
+const PIPE_PREFIXES: [&str; 4] = [
+    r"\\.\pipe",
+    r"\\localhost\pipe",
+    r"\\?\UNC\localhost\pipe",
+    "//localhost/pipe",
+];
+
+#[cfg(windows)]
+impl Pipe {
+    fn new(name: &str) -> Self {
+        let name = format!("fastlsp-security-{}-{name}.ts", std::process::id());
+        let runtime = tokio::runtime::Runtime::new().expect("build runtime");
         let pipe = runtime.block_on(async {
-            ServerOptions::new()
+            tokio::net::windows::named_pipe::ServerOptions::new()
                 .first_pipe_instance(true)
                 // The default would hide what this test is about.
                 .reject_remote_clients(false)
                 .create(format!(r"\\.\pipe\{name}"))
                 .expect("create pipe")
         });
-        let path =
-            format!("{prefix}/{name}").replace('/', if prefix.contains('\\') { "\\" } else { "/" });
+        Self {
+            name,
+            runtime,
+            pipe,
+        }
+    }
+
+    fn path(&self, prefix: &str) -> String {
+        let separator = if prefix.contains('\\') { '\\' } else { '/' };
+        format!("{prefix}{separator}{}", self.name)
+    }
+
+    fn was_opened(&self) -> bool {
+        let limit = std::time::Duration::from_millis(100);
+        let connect = async { tokio::time::timeout(limit, self.pipe.connect()).await };
+        self.runtime.block_on(connect).is_ok()
+    }
+}
+
+#[cfg(windows)]
+fn network_and_device_paths_are_never_opened() {
+    let workspace = Workspace::new("echo");
+    workspace.write("main.ts", "shared = 1;\n");
+    let cli = Cli::new(&workspace);
+    let pipe = Pipe::new("path");
+    for prefix in PIPE_PREFIXES {
+        let path = pipe.path(prefix);
         for args in [
             ["check", &path].as_slice(),
             &["outline", &path],
@@ -502,10 +620,7 @@ fn network_and_device_paths_are_never_opened() {
         ] {
             let output = cli.run(args);
             assert_eq!(output.status.code(), Some(1), "{output:?}");
-            let opened = runtime.block_on(async {
-                tokio::time::timeout(Duration::from_millis(100), pipe.connect()).await
-            });
-            assert!(opened.is_err(), "{path} was opened: {output:?}");
+            assert!(!pipe.was_opened(), "{path} was opened: {output:?}");
             let text = text(&output);
             assert!(text.contains("security policy violation"), "{text}");
         }
@@ -515,10 +630,7 @@ fn network_and_device_paths_are_never_opened() {
         cli.expect_partial_check("main.ts");
         fs::remove_file(workspace.root().join(".git")).expect("remove .git");
         cli.run(&["stop"]);
-        let opened = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(100), pipe.connect()).await
-        });
-        assert!(opened.is_err(), "{path} was opened as a git directory");
+        assert!(!pipe.was_opened(), "{path} was opened as a git directory");
     }
 }
 

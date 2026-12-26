@@ -14,7 +14,7 @@ use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
 use super::session::{run_blocking, WorkspaceSession};
 use super::{lock, DaemonState};
-use crate::daemon::root::{is_path_within_root, Language};
+use crate::daemon::root::{is_file_on_disk, is_path_within_root, Language};
 use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
@@ -366,7 +366,7 @@ fn is_independent_target(uri: &str, target: QueryTarget<'_>) -> bool {
         matches!(name, Some("tests" | "benches" | "examples"))
             && dir
                 .parent()
-                .is_some_and(|package| package.join("Cargo.toml").is_file())
+                .is_some_and(|package| is_file_on_disk(&package.join("Cargo.toml")))
     });
     let checked = match target {
         QueryTarget::File(uri) => uri_to_path(uri).ok(),

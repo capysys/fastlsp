@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{Error, ErrorKind, Read};
 use std::path::Path;
 
-use crate::daemon::root::confine_path_to_workspace;
+use crate::daemon::root::{confine_path_to_workspace, leads_off_disk, off_disk_error};
 use crate::error::{FastLspError, Result};
 
 /// Largest file that is read. Hand-written code stays far below it, and an answer for a larger
@@ -32,6 +32,11 @@ pub fn read_text_within(root: &Path, path: &Path) -> Result<String> {
 /// Reads a file of at most `limit` bytes.
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let failed = |err| FastLspError::file_access(path, err);
+    // It may have become a link since the caller looked at it. Open documents are read again and
+    // again.
+    if leads_off_disk(path, path) {
+        return Err(off_disk_error(path));
+    }
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

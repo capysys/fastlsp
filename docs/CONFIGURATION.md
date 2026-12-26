@@ -94,7 +94,7 @@ Each workspace is identified by its nearest manifest and its language, so packag
 
 ### Global configuration
 
-Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/config.toml` or `~/.config/fastlsp/config.toml` elsewhere.
+Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/config.toml` or `~/.config/fastlsp/config.toml` elsewhere. `fastlsp doctor` prints it. If none of these variables holds an absolute path, there is no global configuration.
 
 ```toml
 # Preferred server per language: typescript, python, rust or go.
@@ -115,7 +115,7 @@ Run `fastlsp stop` after changing the file, so that language servers start again
 
 ### Trusted workspaces
 
-Programs that come with a project, such as `node_modules/.bin/vtsls` or `.venv/bin/basedpyright`, can do anything your account can. fastlsp only runs them, and lets language servers use the TypeScript version and Python environment of the project, if the project is in `trusted_workspaces`. An entry is an absolute path and covers everything below it. On Windows, write it in single quotes: `'C:\Users\me\work'`.
+Programs that come with a project, such as `node_modules/.bin/vtsls` or `.venv/bin/basedpyright`, can do anything your account can. fastlsp only runs them, and lets language servers use the TypeScript version and Python environment of the project, if the project is in `trusted_workspaces`. An entry is an absolute path and covers everything below it. If it is only a package of a repository, tools of the rest of the repository stay unused. On Windows, write it in single quotes: `'C:\Users\me\work'`.
 
 Without that, fastlsp uses the servers on your `PATH`. The result of `check` is `partial` if it would differ, and says why:
 
@@ -126,7 +126,7 @@ If the only server is one of the project, the error names it.
 
 ### Environment variables
 
-Language servers get the variables they are known to need, such as `PATH`, `HOME`, proxies without a password, and those of Cargo, Go, Node.js, Python and C compilers. Everything else is left out, above all names that contain `TOKEN`, `SECRET`, `PASSW`, `KEY`, `AUTH` or `SSH`. If a build script or a private registry needs one of those, list its name in `pass_env`. `src/environment.rs` has the whole list.
+Language servers get the variables they are known to need, such as `PATH`, `HOME`, proxies without a password, and those of Cargo, Go, Node.js, Python and C compilers. Everything else is left out, above all names that contain `TOKEN`, `SECRET`, `PASSW`, `KEY`, `AUTH` or `SSH`. Paths in a workspace that is not trusted are removed from most of the others. If a build script or a private registry needs one of them, list its name in `pass_env`. `src/environment.rs` has the whole list.
 
 The daemon keeps the variables it was started with. To change one, run `fastlsp stop`, and the next call starts a new daemon.
 

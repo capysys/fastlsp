@@ -12,7 +12,7 @@ use crate::daemon::client::{
 };
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
-    default_global_config_path, detect_installed_servers, load_global_config, GlobalConfig,
+    default_global_config_path, detect_installed_servers, load_user_config, GlobalConfig,
     ServerDetection,
 };
 use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
@@ -471,7 +471,7 @@ async fn handle_daemon(args: DaemonArgs) -> Result<()> {
 
 async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let global = load_global_config(&default_global_config_path()).unwrap_or_else(|err| {
+    let global = load_user_config().unwrap_or_else(|err| {
         eprintln!("warning: {}", err.user_message());
         GlobalConfig::default()
     });
@@ -486,7 +486,10 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         arch: std::env::consts::ARCH,
         ipc_endpoint: ipc_endpoint_display(),
         log_dir: default_log_dir().display().to_string(),
-        global_config_path: default_global_config_path().display().to_string(),
+        global_config_path: default_global_config_path().map_or_else(
+            || "none, because this user has no home directory".to_string(),
+            |path| path.display().to_string(),
+        ),
         cwd: cwd.display().to_string(),
         wsl2_mnt_warning,
         daemon_running: daemon_status.is_some(),

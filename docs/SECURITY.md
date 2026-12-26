@@ -18,7 +18,10 @@ A workspace is the directory of the project and everything around it up to the r
 | Nothing above the root of the git repository is ever considered part of the project, not even for a trusted one. Outside of git, that goes for everything above the project. | `servers_above_the_git_root_are_not_run`, `packages_find_tools_of_their_repository_but_not_beyond` |
 | Entries of `PATH` that lead into an untrusted workspace are skipped, and so are relative ones. | `path_entries_in_the_workspace_are_not_searched` |
 | The `cargo` that `check` calls to list the packages of a workspace is never one from an untrusted workspace. | `cargo_of_the_workspace_is_not_run` |
-| A link in an untrusted workspace does not lead to a program elsewhere, and trust for a directory does not extend beyond it. | `links_of_the_workspace_do_not_lead_to_trusted_programs`, `trust_covers_whole_directories_of_the_workspace` |
+| A link in an untrusted workspace does not lead to a program elsewhere, and trust for a directory does not extend beyond it, neither with `..` nor through a link. | `links_of_the_workspace_do_not_lead_to_trusted_programs`, `trust_covers_whole_directories_of_the_workspace`, `trust_in_a_package_does_not_extend_to_its_repository` |
+| If you only trust a package of a repository, servers do not use the TypeScript version or the Python environment of the rest. | `trust_in_a_package_does_not_cover_the_compiler_of_its_repository`, `trust_in_a_package_does_not_cover_the_python_of_its_repository` |
+| `typescript-language-server` is told which TypeScript version to load, and not started if there is none but that of an untrusted workspace. | `typescript_language_server_never_searches_for_a_compiler_itself` |
+| The Python interpreter that servers get instead is not a link into an untrusted workspace. Without any on your `PATH`, they get a path that nobody can create. | `interpreters_linked_from_the_workspace_are_not_used`, `nobody_can_provide_a_missing_interpreter` |
 | A result that differs because the project's own TypeScript or Python environment was left out is `partial` and says so. | `results_without_the_tools_of_the_project_are_not_complete` |
 | Trusted workspaces use their own tools. | `trusted_workspaces_use_their_own_tools` |
 
@@ -26,13 +29,15 @@ A workspace is the directory of the project and everything around it up to the r
 
 ## Repository configuration
 
-A `fastlsp.toml` inside a repository can select a server, but never introduce a command.
+A `fastlsp.toml` inside a repository can select a server, but never introduce a command. Only your own configuration can allow one.
 
 | Claim | Proof |
 | --- | --- |
 | `cmd`, `exec`, `shell` and `args` are rejected. | `rejects_shell_or_args_in_repo_config` |
 | `preset` only accepts the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`. | `rejects_unknown_preset_in_repo_config` |
 | `command` and `binary` only accept an absolute path that you have listed in `allowlisted_binaries` in your own configuration. | `rejects_arbitrary_command_in_repo_config`, `permits_binary_explicitly_allowlisted_in_global_config` |
+| The path that you listed is the one that starts, even if the repository names a link to it. | `repositories_cannot_move_an_allowlisted_binary` |
+| A workspace cannot stand in for your own configuration, not even if you have no home directory. | `workspaces_cannot_provide_the_configuration_of_the_user` |
 | On Windows, a launcher written by npm is not executed: fastlsp reads the script path from it and starts Node.js without a shell. | `windows_npm_launcher_runs_without_a_shell` (Windows) |
 
 ## Environment
@@ -43,7 +48,9 @@ The daemon and all language servers get a short list of variables that programs 
 | --- | --- |
 | Tokens, keys, passwords and SSH variables reach neither the daemon nor a language server. | `daemon_does_not_inherit_secrets`, `servers_do_not_inherit_secrets` |
 | A variable that fastlsp does not know is left out. So is a known one whose name contains `TOKEN`, `SECRET`, `PASSW`, `PASSPHRASE`, `CREDENTIAL`, `KEY`, `AUTH` or `SSH`, or whose value is a URL with a user name. | `only_known_variables_without_secrets_are_passed_on` |
-| Variables that name directories to load code from, such as `PYTHONPATH` and `NODE_PATH`, lose the entries in an untrusted workspace. | `code_is_only_loaded_from_trusted_directories` |
+| For language servers, a variable whose value is a path or a list of paths loses the absolute ones in an untrusted workspace, unless it names a directory of your user or the system, such as `HOME` and `TEMP`. | `code_is_only_loaded_from_trusted_directories`, `single_directories_and_programs_have_to_be_trusted_too` |
+| `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPATH`, `NODE_PATH` and the library paths of Linux and macOS lose relative paths as well. | `code_is_only_loaded_from_trusted_directories` |
+| The same goes for asking `rust-analyzer` for its version, which happens before it is used. | `libraries_of_the_workspace_are_not_loaded` |
 | Your own `pass_env` is the only exception. | `variables_named_by_the_user_are_passed_on` |
 | On Windows, language servers are told not to look for programs in the current directory, which is the project (`NoDefaultCurrentDirectoryInExePath`). | `programs_are_not_searched_in_the_current_directory` (Windows) |
 
@@ -55,7 +62,9 @@ Each request names the workspace it belongs to, and fastlsp reads source files a
 | --- | --- |
 | The daemon rejects requests without an absolute workspace directory. | `requests_have_to_name_their_workspace` |
 | A path that leaves the workspace is rejected by `check`, `impact`, `context`, `outline` and `hook`, whether with `..`, as an absolute path, or through a symbolic link or junction. | `links_out_of_the_workspace_are_rejected` |
-| On Windows, network and device paths are rejected before anything opens them. Opening one would already sign you in to a foreign server. This includes links that lead there, and the `.git` file of a repository. | `network_and_device_paths_are_never_opened` (Windows), `network_and_device_paths_are_recognized_without_opening_them` (Windows) |
+| On Windows, fastlsp rejects network and device paths before it opens them. Opening one would already sign you in to a foreign server. This includes links that lead there, and paths that programs understand differently, such as `\\?\C:\link\..\a.ts`. | `network_and_device_paths_are_never_opened` (Windows), `network_and_device_paths_are_recognized_without_opening_them` (Windows) |
+| The same goes for what a repository can name itself: a `.git` file or link, and the `binary` in `fastlsp.toml`. | `network_and_device_paths_are_never_opened` (Windows), `links_off_the_disk_are_no_git_directories` (Windows), `binaries_named_by_a_repository_are_not_opened` (Windows) |
+| An open file is not read again after a link has replaced it or a directory above it. | `documents_replaced_by_links_are_not_read_again` |
 | A workspace on a network share only reaches that share. | `workspaces_on_a_share_only_reach_that_share` (Windows) |
 | Paths are compared exactly, so a similar name is not mistaken for the workspace. | `names_that_only_look_the_same_are_told_apart` |
 | Results never quote source lines from outside the workspace, even if a language server names such a location. | `code_outside_of_the_workspace_is_not_quoted`, `files_outside_of_the_workspace_are_not_quoted` |
@@ -133,7 +142,8 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 ## Not covered
 
 - **What a language server does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. fastlsp only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
-- **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted.
+- **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, fastlsp does not start it, but a language server could.
+- **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
 - **Other programs of your user.** They can talk to the daemon, change its configuration, and exchange a file between a check and its use.
 - **Hard links.** They cannot be told from ordinary files.
 - **Network drives with a letter.** You connected them, so they count as local disks.

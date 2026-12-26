@@ -8,10 +8,10 @@ use std::process::Stdio;
 use serde::Deserialize;
 
 use crate::daemon::files::{read_source_text, MAX_FILE_BYTES};
-use crate::daemon::registry::{default_global_config_path, load_global_config, tool_command};
+use crate::daemon::registry::{load_user_config, tool_command};
 use crate::daemon::root::{
-    canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_source_in_output,
-    resolve_workspace, Language,
+    canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_file_on_disk,
+    is_source_in_output, resolve_workspace, Language,
 };
 use crate::error::FastLspError;
 
@@ -286,11 +286,11 @@ fn workspace_members(package: &Path) -> HashSet<PathBuf> {
     }
 
     // There is nothing to ask about a package that is not part of a workspace.
-    if cargo_workspace_root(package) == package && !package.join("Cargo.toml").is_file() {
+    if cargo_workspace_root(package) == package && !is_file_on_disk(&package.join("Cargo.toml")) {
         return HashSet::new();
     }
     // Whatever is wrong with the configuration is reported as soon as a server is started.
-    let global = load_global_config(&default_global_config_path()).unwrap_or_default();
+    let global = load_user_config().unwrap_or_default();
     let Some(mut cargo) = tool_command("cargo", Language::Rust, package, &global) else {
         return HashSet::new();
     };

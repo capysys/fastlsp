@@ -8,10 +8,9 @@ use serde_json::Value;
 
 use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{
-    default_global_config_path, load_global_config, load_repo_config, resolve_server, tool_command,
-    GlobalConfig, SearchPath,
+    load_repo_config, load_user_config, resolve_server, tool_command, GlobalConfig, SearchPath,
 };
-use crate::daemon::root::Language;
+use crate::daemon::root::{is_file_on_disk, metadata_on_disk, Language};
 use crate::error::Result;
 use crate::ipc::measure_rss_bytes;
 use crate::mcp::stdio::mcp_tools_schema_stats;
@@ -79,7 +78,7 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
 
     if let Some(repo) = &detected {
         // 1. Measure CLI compiler / type-checker if installed.
-        let global_cfg = load_global_config(&default_global_config_path()).unwrap_or_default();
+        let global_cfg = load_user_config().unwrap_or_default();
         if let Some((display_cmd, mut checker)) =
             detect_cold_checker(repo.language, &repo.root, &global_cfg)
         {
@@ -308,7 +307,7 @@ pub fn detect_repo(cwd: &Path) -> Option<DetectedRepo> {
 
     for ancestor in cwd.ancestors() {
         for (manifest, lang) in MANIFESTS {
-            if ancestor.join(manifest).is_file() {
+            if is_file_on_disk(&ancestor.join(manifest)) {
                 let target_file = find_file_for_language(ancestor, *lang);
                 return Some(DetectedRepo {
                     root: ancestor.to_path_buf(),
@@ -333,7 +332,7 @@ fn find_file_for_language(root: &Path, lang: Language) -> Option<PathBuf> {
 
     for rel in candidates {
         let p = root.join(rel);
-        if p.is_file() {
+        if is_file_on_disk(&p) {
             return Some(p);
         }
     }
@@ -356,11 +355,14 @@ fn scan_for_language_file(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        let Some(metadata) = metadata_on_disk(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
             if Language::from_path(&path).is_ok_and(|l| l.config_key() == lang.config_key()) {
                 files.push(path);
             }
-        } else if path.is_dir() {
+        } else if metadata.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !matches!(
                 name,

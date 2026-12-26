@@ -9,7 +9,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::files::read_source_text;
-use crate::daemon::root::{is_source_in_output, Language};
+use crate::daemon::root::{is_source_in_output, leads_off_disk, off_disk_error, Language};
 use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::uri::path_to_uri;
@@ -186,6 +186,9 @@ impl DocumentSyncState {
     ///
     /// The file is read once: new content travels in the returned action.
     pub fn diff_file(&self, path: &Path, language: Language) -> Result<PendingSync> {
+        if leads_off_disk(path, path) {
+            return Err(off_disk_error(path));
+        }
         let path = fs::canonicalize(path)?;
         let text = read_source_text(&path)?;
         let content = ContentId::of(&text);
@@ -343,13 +346,19 @@ impl DocumentSyncState {
             .collect()
     }
 
-    /// Returns tracked documents that no longer exist on disk.
+    /// Returns tracked documents that no longer exist on disk. This includes those that a link has
+    /// replaced since, which may lead out of the workspace.
     pub fn deleted_files(&self) -> Vec<PathBuf> {
+        let is_deleted = |path: &Path| {
+            leads_off_disk(path, path)
+                || match fs::canonicalize(path) {
+                    Ok(current) => current != path,
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                }
+        };
         self.documents
             .keys()
-            .filter(|path| {
-                fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            })
+            .filter(|path| is_deleted(path))
             .cloned()
             .collect()
     }
@@ -907,5 +916,23 @@ mod tests {
         assert_eq!(deleted.len(), 1);
         sync.forget(&deleted[0]);
         assert_eq!(sync.tracked_count(), 0);
+    }
+
+    #[test]
+    fn documents_replaced_by_links_are_not_read_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [src, outside] = ["src", "outside"].map(|name| tmp.path().join(name));
+        for dir in [&src, &outside] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("a.py"), "x = 1\n").unwrap();
+        }
+        let mut sync = DocumentSyncState::new();
+        let open = sync.diff_file(&src.join("a.py"), Language::Python).unwrap();
+        sync.commit(&open, 0);
+        assert!(sync.deleted_files().is_empty());
+
+        fs::remove_dir_all(&src).unwrap();
+        assert!(crate::daemon::root::tests::link_dir(&outside, &src));
+        assert_eq!(sync.deleted_files().len(), 1);
     }
 }

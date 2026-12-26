@@ -23,3 +23,5 @@ Left out while closing security holes for 0.8.0:
 - **Audits on a schedule.** `cargo audit` only runs with changes, but new advisories appear at any time.
 - **Attestations in `fastlsp update`.** It only compares checksums. Verifying a signature needs a library or the GitHub CLI.
 - **A command to trust a project**, such as `fastlsp trust`, instead of editing `config.toml`.
+- **Logs and statistics without a home directory.** They go to `fastlsp` in the shared temporary directory, where another user could have created it first.
+- **Paths within flags.** `RUSTFLAGS`, `CFLAGS` and the like can name files of an untrusted workspace. Removing them needs a parser for each.

@@ -56,6 +56,9 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     }
     if args.iter().any(|arg| arg == "--version") {
         // Asked of `rust-analyzer` to tell it from an unusable `rustup` proxy.
+        if let Some(dump) = std::env::var_os("FASTLSP_TEST_DUMP") {
+            fs::write(dump, environment()).expect("write environment");
+        }
         println!("fake-server 1.0.0");
         return ExitCode::SUCCESS;
     }

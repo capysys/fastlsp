@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
-use crate::daemon::registry::{
-    default_global_config_path, load_global_config, load_repo_config, resolve_server, SearchPath,
-};
+use crate::daemon::registry::{load_repo_config, load_user_config, resolve_server, SearchPath};
 use crate::daemon::root::{
     cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
 };
@@ -294,7 +292,7 @@ impl DaemonState {
         let (language, root) = (key.language, key.manifest_root.clone());
         let search = SearchPath::from_env(client_path);
         let (resolved, git_head, (project_root, diagnostics_root)) = run_blocking(move || {
-            let global_cfg = load_global_config(&default_global_config_path())?;
+            let global_cfg = load_user_config()?;
             let repo_cfg = load_repo_config(&root, &global_cfg)?;
             let resolved =
                 resolve_server(language, &root, &global_cfg, repo_cfg.as_ref(), &search)?;

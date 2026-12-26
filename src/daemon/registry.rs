@@ -11,7 +11,7 @@ use toml_edit::{DocumentMut, Item};
 use crate::daemon::files::read_text_within;
 use crate::daemon::root::{
     canonicalize_best_effort, confine_path_to_workspace, enclosing_checkout, language_root,
-    Language,
+    leads_off_disk, metadata_on_disk, Language,
 };
 use crate::daemon::trust::{WithheldTools, WorkspaceTrust, VENV_DIRS};
 use crate::environment;
@@ -136,42 +136,30 @@ pub struct GlobalConfig {
     pub preferred_presets: HashMap<String, String>,
 }
 
-/// Returns the platform-standard global user configuration path.
-pub fn default_global_config_path() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = env::var("APPDATA") {
-            if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("fastlsp").join("config.toml");
-            }
-        }
-        if let Ok(profile) = env::var("USERPROFILE") {
-            if !profile.is_empty() {
-                return PathBuf::from(profile)
-                    .join(".config")
-                    .join("fastlsp")
-                    .join("config.toml");
-            }
-        }
-        PathBuf::from("fastlsp-config.toml")
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("fastlsp").join("config.toml");
-            }
-        }
-        if let Ok(home) = env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join("fastlsp")
-                    .join("config.toml");
-            }
-        }
-        PathBuf::from("fastlsp-config.toml")
-    }
+/// Returns the platform-standard global user configuration path, or `None` if this user has no home
+/// directory. A path relative to the current directory would belong to some project.
+pub fn default_global_config_path() -> Option<PathBuf> {
+    // The directory for configuration files, and the home directory.
+    let [config, home] = if cfg!(windows) {
+        ["APPDATA", "USERPROFILE"]
+    } else {
+        ["XDG_CONFIG_HOME", "HOME"]
+    };
+    let dir = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    let config = dir(config).or_else(|| Some(dir(home)?.join(".config")))?;
+    Some(config.join("fastlsp").join("config.toml"))
+}
+
+/// Loads the configuration of this user, or returns defaults if there is none.
+pub fn load_user_config() -> Result<GlobalConfig> {
+    default_global_config_path().map_or_else(
+        || Ok(GlobalConfig::default()),
+        |path| load_global_config(&path),
+    )
 }
 
 /// Loads `GlobalConfig` from disk if present, otherwise returns defaults.
@@ -194,13 +182,7 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
     let security = doc.get("security").and_then(Item::as_table);
     if let Some(list) = security.and_then(|table| table.get("trusted_workspaces")) {
         for dir in string_list("trusted_workspaces", list)? {
-            let dir = PathBuf::from(dir);
-            if !dir.is_absolute() {
-                return Err(FastLspError::Config(format!(
-                    "trusted_workspaces entry '{}' must be an absolute path",
-                    dir.display()
-                )));
-            }
+            let dir = absolute_entry("trusted_workspaces", &dir)?;
             cfg.trusted_workspaces.push(dir);
         }
     }
@@ -217,7 +199,8 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
             let s = val.as_str().ok_or_else(|| {
                 FastLspError::Config("allowlisted_binaries entries must be strings".to_string())
             })?;
-            cfg.allowlisted_binaries.push(PathBuf::from(s));
+            let binary = absolute_entry("allowlisted_binaries", s)?;
+            cfg.allowlisted_binaries.push(binary);
         }
     }
 
@@ -237,6 +220,17 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
     }
 
     Ok(cfg)
+}
+
+/// Relative paths would mean something else in every project.
+fn absolute_entry(list: &str, entry: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(entry);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    Err(FastLspError::Config(format!(
+        "{list} entry '{entry}' must be an absolute path"
+    )))
 }
 
 /// Reads a list whose entries have to be strings, so that a typo does not go unnoticed.
@@ -355,6 +349,8 @@ pub fn parse_repo_config(toml_str: &str, global: &GlobalConfig) -> Result<RepoCo
     Ok(cfg)
 }
 
+/// Returns the allowlisted path of the user for the same file as `candidate`. The one of the
+/// repository may be a link that later leads elsewhere.
 fn verify_allowlisted_binary(candidate: &Path, global: &GlobalConfig) -> Result<PathBuf> {
     if !candidate.is_absolute() {
         return Err(FastLspError::SecurityPolicy(format!(
@@ -362,22 +358,28 @@ fn verify_allowlisted_binary(candidate: &Path, global: &GlobalConfig) -> Result<
             candidate.display()
         )));
     }
-    let normalized_candidate = normalize_for_allowlist(candidate);
-    for allowed in &global.allowlisted_binaries {
-        if normalize_for_allowlist(allowed) == normalized_candidate {
-            return Ok(candidate.to_path_buf());
-        }
-    }
-
-    Err(FastLspError::SecurityPolicy(format!(
-        "repository binary '{}' is not allowlisted in user global config",
-        candidate.display()
-    )))
+    let find = |key: &dyn Fn(&Path) -> String| {
+        let candidate = key(candidate);
+        let mut allowed = global.allowlisted_binaries.iter();
+        allowed.find(|allowed| key(allowed) == candidate).cloned()
+    };
+    // Nobody but the user can make fastlsp open a path on another machine, not even to find out
+    // whether it is the same as an allowed one.
+    let found = find(&|path| allowlist_key(path)).or_else(|| {
+        let may_look =
+            !global.allowlisted_binaries.is_empty() && !leads_off_disk(candidate, Path::new(""));
+        may_look.then(|| find(&|path| allowlist_key(&canonicalize_best_effort(path))))?
+    });
+    found.ok_or_else(|| {
+        FastLspError::SecurityPolicy(format!(
+            "repository binary '{}' is not allowlisted in user global config",
+            candidate.display()
+        ))
+    })
 }
 
-fn normalize_for_allowlist(path: &Path) -> String {
-    let canonical = canonicalize_best_effort(path);
-    let raw = canonical.to_string_lossy();
+fn allowlist_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
     let stripped = strip_windows_verbatim_prefix(&raw).replace('\\', "/");
     #[cfg(windows)]
     {
@@ -416,6 +418,13 @@ impl ResolvedServer {
             .map(|preset| preset.id)
     }
 
+    /// Returns true unless `program` is part of a project that the user does not trust.
+    pub fn may_run(&self, program: &Path) -> bool {
+        self.withheld
+            .as_ref()
+            .is_none_or(|withheld| withheld.trust().allows(program))
+    }
+
     /// Returns the program and arguments to start this server with.
     ///
     /// npm installs servers on Windows as `.cmd` launchers, which only `cmd.exe` can run.
@@ -426,7 +435,9 @@ impl ResolvedServer {
     pub fn launch_command(&self) -> (PathBuf, Vec<String>) {
         #[cfg(windows)]
         if let Some((node, script)) =
-            resolve_npm_launcher(&self.executable, self.path_env.as_deref())
+            resolve_npm_launcher(&self.executable, self.path_env.as_deref(), |program| {
+                self.may_run(program)
+            })
         {
             let mut args = vec![script.to_string_lossy().into_owned()];
             args.extend(self.args.iter().cloned());
@@ -438,7 +449,11 @@ impl ResolvedServer {
 
 /// Resolves an npm `.cmd` launcher to its `node` executable and entry script.
 #[cfg(windows)]
-fn resolve_npm_launcher(launcher: &Path, path_env: Option<&OsStr>) -> Option<(PathBuf, PathBuf)> {
+fn resolve_npm_launcher(
+    launcher: &Path,
+    path_env: Option<&OsStr>,
+    may_run: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, PathBuf)> {
     if !has_batch_extension(launcher) {
         return None;
     }
@@ -455,11 +470,11 @@ fn resolve_npm_launcher(launcher: &Path, path_env: Option<&OsStr>) -> Option<(Pa
         .unwrap_or_default();
     // Launchers prefer a `node` next to them over the one in `PATH`.
     let node = Some(dir.join("node.exe"))
-        .filter(|local| local.is_file())
+        .filter(|local| local.is_file() && may_run(local))
         .or_else(|| {
             env::split_paths(&path_env)
                 .filter_map(|dir| find_executable_in_dir(&dir, "node"))
-                .find(|node| !has_batch_extension(node))
+                .find(|node| !has_batch_extension(node) && may_run(node))
         })?;
     Some((node, script))
 }
@@ -669,10 +684,13 @@ impl<'a> ToolSearch<'a> {
             // Directories in `PATH` can contain links into the workspace.
             .filter(|(exe, _)| self.trust.allows(exe))
             // A broken rustup proxy must not shadow a working binary later in `PATH`.
-            .find(|(exe, _)| {
-                preset.id != "rust-analyzer"
-                    || is_runnable_rust_analyzer_with(exe, &self.global.pass_env)
-            })
+            .find(|(exe, _)| preset.id != "rust-analyzer" || self.is_runnable_rust_analyzer(exe))
+    }
+
+    fn is_runnable_rust_analyzer(&self, exe: &Path) -> bool {
+        let mut vars = self.environment();
+        vars.push(("PATH".into(), self.path_env()));
+        is_runnable_rust_analyzer_with(exe, vars)
     }
 
     /// Returns a server that would have been found if the user trusted the workspace.
@@ -684,7 +702,7 @@ impl<'a> ToolSearch<'a> {
             .find_map(|(dir, _)| {
                 presets
                     .iter()
-                    .find_map(|preset| find_executable_in_dir(dir, preset.binary_name))
+                    .find_map(|preset| find_executable(dir, preset.binary_name, metadata_on_disk))
             })
     }
 
@@ -837,14 +855,14 @@ pub fn tool_command(
 /// and runnable rather than an unpopulated `rustup` proxy shim (which may live
 /// in `~/.cargo/bin`, Homebrew's `opt/rustup/bin`, or a custom `CARGO_HOME`).
 pub fn is_runnable_rust_analyzer(exe: &Path) -> bool {
-    is_runnable_rust_analyzer_with(exe, &[])
+    is_runnable_rust_analyzer_with(exe, environment::for_child(&[], Path::is_absolute))
 }
 
-fn is_runnable_rust_analyzer_with(exe: &Path, pass_env: &[String]) -> bool {
+fn is_runnable_rust_analyzer_with(exe: &Path, vars: Vec<(OsString, OsString)>) -> bool {
     let Ok(output) = Command::new(exe)
         .arg("--version")
         .env_clear()
-        .envs(environment::for_child(pass_env, Path::is_absolute))
+        .envs(vars)
         .stdin(std::process::Stdio::null())
         .output()
     else {
@@ -885,14 +903,23 @@ pub fn resolve_all_in_path(binary_name: &str) -> Vec<PathBuf> {
 /// Probes a single directory for an executable using native Windows `PATHEXT`
 /// (without `cmd /c`) or Unix executable permission checks.
 pub fn find_executable_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
+    find_executable(dir, binary_name, |path| fs::metadata(path).ok())
+}
+
+fn find_executable(
+    dir: &Path,
+    binary_name: &str,
+    metadata: impl Fn(&Path) -> Option<fs::Metadata>,
+) -> Option<PathBuf> {
+    if !metadata(dir)?.is_dir() {
         return None;
     }
 
     #[cfg(windows)]
     {
+        let is_file = |path: &Path| metadata(path).is_some_and(|metadata| metadata.is_file());
         let direct = dir.join(binary_name);
-        if direct.extension().is_some() && direct.is_file() {
+        if direct.extension().is_some() && is_file(&direct) {
             return Some(direct);
         }
 
@@ -911,30 +938,23 @@ pub fn find_executable_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> 
             };
             let candidate_lower =
                 dir.join(format!("{binary_name}{}", ext_clean.to_ascii_lowercase()));
-            if candidate_lower.is_file() {
+            if is_file(&candidate_lower) {
                 return Some(candidate_lower);
             }
             let candidate_orig = dir.join(format!("{binary_name}{ext_clean}"));
-            if candidate_orig.is_file() {
+            if is_file(&candidate_orig) {
                 return Some(candidate_orig);
             }
         }
-        if direct.is_file() {
-            return Some(direct);
-        }
-        None
+        is_file(&direct).then_some(direct)
     }
 
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
         let candidate = dir.join(binary_name);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                return Some(candidate);
-            }
-        }
-        None
+        let found = metadata(&candidate)?;
+        (found.is_file() && found.permissions().mode() & 0o111 != 0).then_some(candidate)
     }
 }
 
@@ -1062,6 +1082,42 @@ preset = "evil-custom-lsp"
             parsed.servers.get("rust"),
             Some(&RepoServerSelection::AllowlistedBinary(custom_bin))
         );
+    }
+
+    /// Launchers start what lies next to them.
+    #[test]
+    fn repositories_cannot_move_an_allowlisted_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [tools, repo] = ["tools", "repo"].map(|name| tmp.path().join(name));
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let allowed = install(&tools, "my-lsp");
+        let linked = repo.join("tools");
+        assert!(crate::daemon::root::tests::link_dir(&tools, &linked));
+        let global = GlobalConfig {
+            allowlisted_binaries: vec![allowed.clone()],
+            ..GlobalConfig::default()
+        };
+        let candidate = linked.join(allowed.file_name().unwrap());
+        let config = format!("[servers.rust]\nbinary = '{}'\n", candidate.display());
+        let parsed = parse_repo_config(&config, &global).unwrap();
+        assert_eq!(
+            parsed.servers.get("rust"),
+            Some(&RepoServerSelection::AllowlistedBinary(allowed))
+        );
+        // Even to compare it, nothing is opened off the disk. The test shows this with the same
+        // file, because only opening it would tell that it is allowed.
+        #[cfg(windows)]
+        {
+            let link = repo.join("device");
+            let tools = fs::canonicalize(&tools).unwrap();
+            crate::daemon::root::tests::link_device(&tools, &link);
+            let through_link = link.join(candidate.file_name().unwrap());
+            assert!(through_link.is_file());
+            let config = format!("binary = '{}'\n", through_link.display());
+            let err = parse_repo_config(&config, &global).unwrap_err();
+            assert!(matches!(err, FastLspError::SecurityPolicy(_)), "{err}");
+        }
     }
 
     #[test]
@@ -1457,19 +1513,20 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
 
     #[test]
     fn parses_global_config_allowlist_and_presets() {
-        let toml = r#"
+        let binary = env::temp_dir().join("lsp-server");
+        let toml = format!(
+            r#"
 [security]
-allowlisted_binaries = ["/opt/custom/lsp-server"]
+allowlisted_binaries = ['{}']
 
 [presets]
 python = "basedpyright"
 typescript = "vtsls"
-"#;
-        let cfg = parse_global_config(toml).unwrap();
-        assert_eq!(
-            cfg.allowlisted_binaries,
-            vec![PathBuf::from("/opt/custom/lsp-server")]
+"#,
+            binary.display()
         );
+        let cfg = parse_global_config(&toml).unwrap();
+        assert_eq!(cfg.allowlisted_binaries, [binary]);
         assert_eq!(
             cfg.preferred_presets.get("python").map(String::as_str),
             Some("basedpyright")
@@ -1501,6 +1558,10 @@ typescript = "vtsls"
                 "must be a list of strings",
             ),
             ("pass_env = [1]", "pass_env must be a list of strings"),
+            (
+                "allowlisted_binaries = [\"tools/lsp\"]",
+                "allowlisted_binaries entry 'tools/lsp' must be an absolute path",
+            ),
         ] {
             let err = settings(line).unwrap_err().to_string();
             assert!(err.contains(message), "{line}: {err}");

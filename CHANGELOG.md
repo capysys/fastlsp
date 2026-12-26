@@ -12,6 +12,7 @@ A repository can no longer choose which programs run, and neither the daemon nor
 
 - If you relied on language servers, the TypeScript version or the Python environment of your projects, add the projects to `trusted_workspaces` in your `config.toml`. [Configuration](docs/CONFIGURATION.md#trusted-workspaces) explains how. Until then, fastlsp uses the servers on your `PATH`, and a check is `partial` if this can change its result.
 - If a build script or private registry needs a token from the environment, add the name of the variable to `pass_env`.
+- Entries of `allowlisted_binaries` have to be absolute paths. Relative ones are now an error.
 - Run `fastlsp stop` after changing `config.toml`.
 
 ### Added
@@ -31,7 +32,10 @@ A repository can no longer choose which programs run, and neither the daemon nor
 - Language servers in `node_modules/.bin`, `.venv`, `venv` and `.conda` ran without being asked for, and so did those in directories of the workspace that are on `PATH`. They now need `trusted_workspaces`, and so do the TypeScript version and the Python interpreter of the project, which servers on `PATH` used to load, and a `cargo` in the workspace.
 - The daemon and language servers inherited all environment variables, including tokens, keys, passwords and SSH variables. They now only get those known to be needed.
 - The daemon accepted requests without a workspace and then read any file. It now rejects them.
-- On Windows, a path or link to a network share could make fastlsp sign in to a foreign server. Such paths, and those of devices, are now rejected without being opened.
+- On Windows, a path or link to a network share could make fastlsp sign in to a foreign server, and so could the `binary` in a `fastlsp.toml`. Such paths, and those of devices, are now rejected without being opened.
+- A repository could name a link to a binary in `allowlisted_binaries`. The binary then started from the directory of the repository, where a launcher could find other files than its own.
+- Without a home directory, fastlsp took a `fastlsp-config.toml` in the current directory for the configuration of the user.
+- Variables such as `VIRTUAL_ENV`, `PYTHONHOME` and `LD_LIBRARY_PATH` could make language servers load code from the workspace. Paths in an untrusted workspace are now removed from them.
 - `impact` and `context` could quote files outside of the workspace, and `fastlsp.toml` or `tsconfig.json` could be links to files elsewhere.
 - Files of any size were read into memory.
 - On Linux and macOS, fastlsp no longer uses a socket directory that it cannot make private.

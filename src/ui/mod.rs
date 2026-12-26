@@ -14,8 +14,7 @@ use tokio::time::timeout;
 
 use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{
-    default_global_config_path, detect_installed_servers, load_global_config, resolve_in_path,
-    ServerDetection,
+    detect_installed_servers, load_user_config, resolve_in_path, ServerDetection,
 };
 use crate::error::Result;
 use crate::ipc::{ipc_endpoint_display, measure_rss_bytes};
@@ -107,7 +106,7 @@ impl UiContext {
 
         let cwd = self.cwd.clone();
         let fresh = tokio::task::spawn_blocking(move || {
-            let global = load_global_config(&default_global_config_path()).unwrap_or_default();
+            let global = load_user_config().unwrap_or_default();
             detect_installed_servers(Some(&cwd), &global)
         })
         .await

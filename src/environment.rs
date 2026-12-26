@@ -6,9 +6,9 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::daemon::registry::{default_global_config_path, load_global_config};
+use crate::daemon::registry::load_user_config;
 
 /// Variables that are passed on. Upper and lower case are the same.
 const PASSED_NAMES: &[&str] = &[
@@ -117,8 +117,21 @@ const PASSED_NAMES: &[&str] = &[
     // Node.js, without NODE_OPTIONS, which can load code
     "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
-    // Python
+    // Python, without PYTHONSTARTUP and others that name code to run
     "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_SHLVL",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONNOUSERSITE",
+    "PYTHONSAFEPATH",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED",
+    "PYTHONHASHSEED",
 ];
 
 /// Beginnings of further names that are passed on.
@@ -151,8 +164,6 @@ const PASSED_PREFIXES: &[&str] = &[
     "ASDF_",
     "MISE_",
     "PYENV_",
-    "PYTHON",
-    "CONDA_",
     "UV_",
     "NIX_",
 ];
@@ -170,13 +181,37 @@ const SECRET_PARTS: &[&str] = &[
     "SSH",
 ];
 
-/// Lists of directories that programs load code from.
+/// Directories that programs load code from. Unlike in other variables, a relative path cannot be
+/// anything else, and depends on the current directory.
 const CODE_PATHS: &[&str] = &[
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "PYTHONPATH",
     "NODE_PATH",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
+];
+
+/// Directories of the user and the system. Programs need them even if a home directory is a
+/// workspace itself. `PATH` is up to the caller.
+const NEVER_FILTERED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "PUBLIC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
 ];
 
 /// Keeps Windows programs from running files in the current directory, which is the project, when
@@ -187,12 +222,12 @@ const NO_CURRENT_DIRECTORY: &str = "NoDefaultCurrentDirectoryInExePath";
 /// Returns the environment for a daemon started by this process.
 pub fn for_daemon() -> Vec<(OsString, OsString)> {
     // The daemon reports what is wrong with the configuration when it needs it.
-    let config = load_global_config(&default_global_config_path()).unwrap_or_default();
+    let config = load_user_config().unwrap_or_default();
     for_child(&config.pass_env, Path::is_absolute)
 }
 
 /// Returns the variables of this process that are safe to pass on, and those named by `pass_env`.
-/// Lists of directories to load code from only keep what `is_trusted` accepts.
+/// Paths and lists of paths only keep what `is_trusted` accepts.
 pub fn for_child(
     pass_env: &[String],
     is_trusted: impl Fn(&Path) -> bool,
@@ -223,12 +258,23 @@ fn select(
         if !is_passed(&upper) || has_credentials(&upper, &value) {
             return None;
         }
-        if CODE_PATHS.contains(&upper.as_str()) {
-            let dirs = env::split_paths(&value).filter(|dir| dir.is_absolute() && is_trusted(dir));
-            let kept = env::join_paths(dirs).ok()?;
-            return (!kept.is_empty()).then_some((name, kept));
+        if NEVER_FILTERED.contains(&upper.as_str()) {
+            return Some((name, value));
         }
-        Some((name, value))
+        let is_code = CODE_PATHS.contains(&upper.as_str());
+        let is_kept = |path: &PathBuf| {
+            if path.is_absolute() {
+                is_trusted(path)
+            } else {
+                !is_code
+            }
+        };
+        // Splitting takes other values apart, such as URLs.
+        if env::split_paths(&value).all(|path| is_kept(&path)) {
+            return Some((name, value));
+        }
+        let kept = env::join_paths(env::split_paths(&value).filter(is_kept)).ok()?;
+        (!kept.is_empty()).then_some((name, kept))
     })
     .collect()
 }
@@ -311,6 +357,38 @@ mod tests {
             assert_eq!(of(name, &list), [(name.into(), ours.clone().into())]);
             assert!(of(name, theirs.as_os_str()).is_empty());
         }
+        // Relative values of other variables may not be paths at all.
+        let kept = env::join_paths([&relative, &ours]).unwrap();
+        assert_eq!(of("GOPATH", &list), [("GOPATH".into(), kept)]);
+        assert!(of("GOPATH", theirs.as_os_str()).is_empty());
+    }
+
+    #[test]
+    fn single_directories_and_programs_have_to_be_trusted_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [ours, theirs] = ["ours", "theirs"].map(|name| tmp.path().join(name));
+        for name in [
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "PYTHONHOME",
+            "PYTHONUSERBASE",
+            "GOROOT",
+            "RUSTC_WRAPPER",
+        ] {
+            for (value, kept) in [(&ours, true), (&theirs, false)] {
+                let vars = std::iter::once((name.into(), value.clone().into_os_string()));
+                let selected = select(vars, &[], |dir| dir != theirs);
+                assert_eq!(!selected.is_empty(), kept, "{name}={value:?}");
+            }
+        }
+        // These run code or load it, and no server needs them.
+        let unknown = ["PYTHONSTARTUP", "PYTHONPYCACHEPREFIX", "PYTHONBREAKPOINT"];
+        assert!(selected(&unknown.map(|name| (name, "x")), &[]).is_empty());
+        // Other values stay as they are.
+        let proxy = "https://proxy.golang.org,direct";
+        let vars = std::iter::once(("GOPROXY".into(), proxy.into()));
+        let kept = select(vars, &[], |dir| dir != theirs);
+        assert_eq!(kept, [("GOPROXY".into(), proxy.into())]);
     }
 
     #[cfg(windows)]

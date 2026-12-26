@@ -4,7 +4,7 @@
 //! the user has listed it in `trusted_workspaces` of the global configuration.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -12,14 +12,23 @@ use crate::daemon::files::read_text_within;
 use crate::daemon::registry::GlobalConfig;
 use crate::daemon::root::{
     canonicalize_best_effort, confine_path_to_workspace, enclosing_checkout, is_path_within_root,
+    literal_path, MAX_LINKS,
 };
 use crate::error::FastLspError;
 
 /// Directories that hold a Python environment by convention.
 pub const VENV_DIRS: [&str; 3] = [".venv", "venv", ".conda"];
 
+/// Interpreters in such a directory.
+const VENV_PYTHONS: [&str; 4] = [
+    "bin/python",
+    "bin/python3",
+    "Scripts/python.exe",
+    "python.exe",
+];
+
 /// What the user allows to run in one workspace.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceTrust {
     /// The workspace directory and those around it that belong to the same git checkout, closest
     /// first.
@@ -64,10 +73,54 @@ impl WorkspaceTrust {
         &self.boundary
     }
 
-    /// Returns true unless `path` is part of a workspace that the user does not trust.
+    /// Returns true unless opening the absolute `path` involves a part of the workspace that the
+    /// user does not trust. A link there to a program elsewhere counts, because whoever made the
+    /// link chose the program. Such links are not followed.
     pub fn allows(&self, path: &Path) -> bool {
-        self.trusted.iter().any(|dir| passes_through(path, dir))
-            || !passes_through(path, &self.boundary)
+        let Some(mut remaining) = literal_path(path) else {
+            return false;
+        };
+        // The part that has been looked at, without links.
+        let mut resolved = PathBuf::new();
+        let mut links = 0;
+        loop {
+            let mut components = remaining.components();
+            let Some(component) = components.next() else {
+                return self.trusts_dir(&resolved);
+            };
+            let mut rest = components.as_path().to_path_buf();
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Prefix(_) => resolved.push(component),
+                Component::RootDir | Component::Normal(_) => {
+                    resolved.push(component);
+                    if let Ok(target) = fs::read_link(&resolved) {
+                        resolved.pop();
+                        links += 1;
+                        if links > MAX_LINKS || !self.trusts_dir(&resolved) {
+                            return false;
+                        }
+                        rest = target.join(rest);
+                    } else if let Ok(existing) = fs::canonicalize(&resolved) {
+                        // Has the long form of a short name on Windows, for example.
+                        resolved = existing;
+                    }
+                }
+            }
+            remaining = rest;
+        }
+    }
+
+    /// Returns true unless `dir`, which is free of links, is an untrusted part of the workspace.
+    fn trusts_dir(&self, dir: &Path) -> bool {
+        !is_path_within_root(dir, &self.boundary)
+            || self
+                .trusted
+                .iter()
+                .any(|trusted| is_path_within_root(dir, trusted))
     }
 
     /// Returns true if the user trusts the directory of the project itself.
@@ -77,75 +130,88 @@ impl WorkspaceTrust {
 
     /// Returns the tools of the project that must not be used, or `None` if all of them may.
     pub fn withheld(&self) -> Option<WithheldTools> {
-        let dirs: Vec<(PathBuf, bool)> = self
-            .dirs
-            .iter()
-            .map(|dir| (dir.clone(), !self.allows(dir)))
-            .collect();
-        dirs.iter()
-            .any(|(_, withheld)| *withheld)
-            .then(|| WithheldTools {
-                dirs,
-                boundary: self.boundary.clone(),
-            })
+        let is_withheld = self.dirs.iter().any(|dir| !self.allows(dir));
+        is_withheld.then(|| WithheldTools {
+            trust: self.clone(),
+        })
     }
-}
-
-/// Returns true if `path` is in `dir` or leads there or through it with links. A link in `dir` to
-/// a program elsewhere counts, because whoever made the link chose the program.
-fn passes_through(path: &Path, dir: &Path) -> bool {
-    let parts: Vec<&Path> = path.ancestors().collect();
-    // From the top, so that links in `dir` are not followed.
-    let mut parts = parts.into_iter().rev();
-    parts.any(|part| fs::canonicalize(part).is_ok_and(|part| is_path_within_root(&part, dir)))
 }
 
 /// Tools of an untrusted project that its language server has to do without.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WithheldTools {
-    /// Directories that may have tools, closest first, and whether these must not be used.
-    dirs: Vec<(PathBuf, bool)>,
-    boundary: PathBuf,
+    trust: WorkspaceTrust,
+}
+
+/// The TypeScript package that a server would load for the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectTypeScript {
+    /// The path of its `tsserver.js`.
+    Allowed(PathBuf),
+    /// Its version, if it says which one it is.
+    Withheld(Option<String>),
 }
 
 impl WithheldTools {
+    pub fn trust(&self) -> &WorkspaceTrust {
+        &self.trust
+    }
+
     /// Returns true if this includes the directory of the project itself.
     pub fn includes_root(&self) -> bool {
-        self.dirs.first().is_some_and(|(_, withheld)| *withheld)
+        !self.trust.is_trusted()
     }
 
     /// Returns the Python environment of the project if it must not be used.
     pub fn python_environment(&self) -> Option<PathBuf> {
-        self.dirs
+        self.trust
+            .dirs
             .iter()
-            .flat_map(|(dir, withheld)| VENV_DIRS.map(|venv| (dir.join(venv), *withheld)))
+            .flat_map(|dir| VENV_DIRS.map(|venv| dir.join(venv)))
             .find(
-                |(venv, _)| match confine_path_to_workspace(venv, &self.boundary) {
+                |venv| match confine_path_to_workspace(venv, &self.trust.boundary) {
                     Ok(venv) => venv.is_dir(),
                     // A link to somewhere else, where some tools keep all environments.
                     Err(err) => !matches!(err, FastLspError::FileNotFound(_)),
                 },
             )
-            .and_then(|(venv, withheld)| withheld.then_some(venv))
+            .filter(|venv| {
+                let mut pythons = VENV_PYTHONS.iter().map(|python| venv.join(python));
+                !self.trust.allows(venv) || pythons.any(|python| !self.trust.allows(&python))
+            })
+    }
+
+    /// Returns the closest TypeScript package that the project has installed.
+    pub fn typescript(&self) -> Option<ProjectTypeScript> {
+        self.trust.dirs.iter().find_map(|dir| {
+            let package = dir.join("node_modules/typescript");
+            let tsserver = package.join("lib/tsserver.js");
+            if self.trust.allows(&tsserver) {
+                return tsserver
+                    .is_file()
+                    .then_some(ProjectTypeScript::Allowed(tsserver));
+            }
+            let read = |path: &Path| match read_text_within(&self.trust.boundary, path) {
+                Err(FastLspError::FileNotFound(_)) => None,
+                read => Some(read.unwrap_or_default()),
+            };
+            let manifest = read(&package.join("package.json")).or_else(|| read(&tsserver))?;
+            let version = serde_json::from_str::<Value>(&manifest)
+                .ok()
+                .and_then(|manifest| manifest["version"].as_str().map(str::to_string));
+            Some(ProjectTypeScript::Withheld(version))
+        })
     }
 
     /// Returns the version of the TypeScript package of the project if it has one that must not be
     /// used.
     pub fn typescript_version(&self) -> Option<String> {
-        let (manifest, withheld) = self.dirs.iter().find_map(|(dir, withheld)| {
-            let manifest = dir.join("node_modules/typescript/package.json");
-            match read_text_within(&self.boundary, &manifest) {
-                Err(FastLspError::FileNotFound(_)) => None,
-                read => Some((read.unwrap_or_default(), *withheld)),
+        match self.typescript()? {
+            ProjectTypeScript::Allowed(_) => None,
+            ProjectTypeScript::Withheld(version) => {
+                Some(version.unwrap_or_else(|| "of unknown version".to_string()))
             }
-        })?;
-        if !withheld {
-            return None;
         }
-        let version = serde_json::from_str::<Value>(&manifest)
-            .ok()
-            .and_then(|manifest| manifest["version"].as_str().map(str::to_string));
-        Some(version.unwrap_or_else(|| "of unknown version".to_string()))
     }
 }
 
@@ -153,6 +219,7 @@ impl WithheldTools {
 mod tests {
     use super::*;
     use crate::daemon::root::tests::link_dir;
+    use crate::lsp::uri::display_path;
 
     fn trust(root: &Path, trusted: &[&Path]) -> WorkspaceTrust {
         let global = GlobalConfig {
@@ -206,6 +273,41 @@ mod tests {
         for unrelated in [&elsewhere, &top.join("missing"), &tool] {
             assert!(!trust(&package, &[unrelated]).is_trusted());
         }
+    }
+
+    #[test]
+    fn trust_in_a_package_does_not_extend_to_its_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        let repo = dir(top.join("repo"));
+        dir(repo.join(".git"));
+        let package = dir(repo.join("packages/a"));
+        let evil = dir(repo.join("evil"));
+        let elsewhere = dir(top.join("elsewhere"));
+        assert!(link_dir(&evil, &package.join("linked")));
+        assert!(link_dir(&elsewhere, &package.join("out")));
+        assert!(link_dir(&package, &repo.join("back")));
+        // A link of the user to one of the repository, which can lead anywhere.
+        assert!(link_dir(&elsewhere, &repo.join("jump")));
+        assert!(link_dir(&repo.join("jump"), &elsewhere.join("chain")));
+
+        let trust = trust(&package, &[&package]);
+        for path in [&package, &package.join("bin"), &package.join("out")] {
+            assert!(trust.allows(path), "{path:?}");
+        }
+        // Windows removes `..` from ordinary paths itself.
+        let ordinary = PathBuf::from(display_path(&package));
+        for path in [
+            ordinary.join("../../evil"),
+            package.join("linked"),
+            repo.join("back"),
+            elsewhere.join("chain"),
+            PathBuf::from("relative"),
+        ] {
+            assert!(!trust.allows(&path), "{path:?}");
+        }
+        assert!(trust.allows(&ordinary.join("../a")));
+        assert!(trust.allows(&ordinary.join("../../../elsewhere")));
     }
 
     #[test]

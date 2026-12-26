@@ -191,8 +191,13 @@ fn read_git_file(path: &Path) -> Option<String> {
 /// Returns the closest ancestor of `dir`, or `dir` itself, that is the root of a git
 /// checkout.
 pub fn enclosing_checkout(dir: &Path) -> Option<&Path> {
-    dir.ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
+    dir.ancestors().find(|ancestor| has_git_dir(ancestor))
+}
+
+/// Returns true for a directory in regular repositories, and for a file in linked worktrees and
+/// submodules.
+fn has_git_dir(dir: &Path) -> bool {
+    metadata_on_disk(&dir.join(".git")).is_some()
 }
 
 /// Walks upward from `start_dir` to find the nearest manifest for `language`.
@@ -205,14 +210,14 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     let mut fallback_hit: Option<PathBuf> = None;
 
     for ancestor in start_dir.ancestors() {
-        if primary.iter().any(|name| ancestor.join(name).is_file()) {
+        let has_file = |name: &&str| is_file_on_disk(&ancestor.join(name));
+        if primary.iter().any(has_file) {
             return Some(ancestor.to_path_buf());
         }
-        if fallback_hit.is_none() && fallback.iter().any(|name| ancestor.join(name).is_file()) {
+        if fallback_hit.is_none() && fallback.iter().any(has_file) {
             fallback_hit = Some(ancestor.to_path_buf());
         }
-        // A directory in regular repositories, a file in linked worktrees and submodules.
-        if ancestor.join(".git").exists() {
+        if has_git_dir(ancestor) {
             break;
         }
     }
@@ -237,7 +242,7 @@ pub fn cargo_workspace_root(package_root: &Path) -> PathBuf {
         {
             found = ancestor;
         }
-        if ancestor.join(".git").exists() {
+        if has_git_dir(ancestor) {
             break;
         }
     }
@@ -248,14 +253,17 @@ pub fn cargo_workspace_root(package_root: &Path) -> PathBuf {
 pub fn detect_git_worktree(start_dir: &Path) -> Option<GitWorktreeInfo> {
     for ancestor in start_dir.ancestors() {
         let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() {
+        let Some(metadata) = metadata_on_disk(&dot_git) else {
+            continue;
+        };
+        if metadata.is_dir() {
             return Some(GitWorktreeInfo {
                 worktree_root: canonicalize_best_effort(ancestor),
                 git_dir: canonicalize_best_effort(&dot_git),
                 is_linked_worktree: false,
             });
         }
-        if dot_git.is_file() {
+        if metadata.is_file() {
             if let Some(contents) = read_git_file(&dot_git) {
                 if let Some(raw_gitdir) = parse_gitdir_pointer(&contents) {
                     let resolved = if Path::new(raw_gitdir).is_absolute() {
@@ -300,11 +308,7 @@ pub fn parse_gitdir_pointer(contents: &str) -> Option<&str> {
 pub fn resolve_git_head_path(start_dir: &Path) -> Option<PathBuf> {
     let wt = detect_git_worktree(start_dir)?;
     let head = wt.git_dir.join("HEAD");
-    if head.is_file() {
-        Some(head)
-    } else {
-        None
-    }
+    is_file_on_disk(&head).then_some(head)
 }
 
 /// Event emitted when `.git/HEAD` transitions between refs or detached commits.
@@ -396,13 +400,11 @@ fn find_nearest_any_manifest(start_dir: &Path) -> Option<PathBuf> {
     let mut fallback_hit: Option<PathBuf> = None;
 
     for ancestor in start_dir.ancestors() {
-        if PRIMARY_MANIFESTS
-            .iter()
-            .any(|name| ancestor.join(name).is_file())
-        {
+        let has_file = |name: &str| is_file_on_disk(&ancestor.join(name));
+        if PRIMARY_MANIFESTS.iter().copied().any(has_file) {
             return Some(ancestor.to_path_buf());
         }
-        if fallback_hit.is_none() && ancestor.join("package.json").is_file() {
+        if fallback_hit.is_none() && has_file("package.json") {
             fallback_hit = Some(ancestor.to_path_buf());
         }
     }
@@ -440,10 +442,7 @@ pub fn confine_path_in_workspace(
     })?;
 
     if leads_off_disk(&candidate, &canon_root) {
-        return Err(FastLspError::SecurityPolicy(format!(
-            "path '{}' leads to a network share or a device",
-            requested.display(),
-        )));
+        return Err(off_disk_error(requested));
     }
 
     match fs::canonicalize(&candidate) {
@@ -514,7 +513,7 @@ fn drive_letter(path: &Path) -> Option<u8> {
 }
 
 /// Links followed for one path before it is considered a cycle, like in the kernel.
-const MAX_LINKS: usize = 40;
+pub(crate) const MAX_LINKS: usize = 40;
 
 /// Returns where the absolute `path` would be if it existed, or `None` if that is impossible to
 /// tell. This is the case for a cycle of links, for a path or link that depends on the current
@@ -535,15 +534,7 @@ fn resolve_nonexistent_path_with(
     path: &Path,
     read_link: impl Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Option<PathBuf> {
-    // Unlike other systems, Windows removes `..` before it looks at any link.
-    #[cfg(windows)]
-    let mut remaining = lexically_normalize(path)?;
-    #[cfg(not(windows))]
-    let mut remaining = path.to_path_buf();
-    if !remaining.is_absolute() {
-        return None;
-    }
-
+    let mut remaining = literal_path(path)?;
     let mut resolved = PathBuf::new();
     let mut broken_links = 0;
     loop {
@@ -593,8 +584,9 @@ fn resolve_nonexistent_path_with(
 /// device. Files next to `root` are fine, wherever that is.
 ///
 /// Windows signs in to every server that it opens a path on, so that it is too late to look at the
-/// result of `fs::canonicalize`. Other systems have no such paths.
-fn leads_off_disk(path: &Path, root: &Path) -> bool {
+/// result of `fs::canonicalize`. Other systems have no such paths. Also returns true for paths that
+/// different programs understand differently.
+pub(crate) fn leads_off_disk(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
         leads_off_disk_with(path, root, |link| fs::read_link(link))
@@ -606,6 +598,13 @@ fn leads_off_disk(path: &Path, root: &Path) -> bool {
     }
 }
 
+pub(crate) fn off_disk_error(path: &Path) -> FastLspError {
+    FastLspError::SecurityPolicy(format!(
+        "path '{}' leads to a network share or a device, or cannot be checked for that",
+        path.display(),
+    ))
+}
+
 /// Tests pass their own `read_link`, because creating links to files needs a privilege.
 #[cfg(windows)]
 fn leads_off_disk_with(
@@ -613,10 +612,8 @@ fn leads_off_disk_with(
     root: &Path,
     read_link: impl Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> bool {
-    if is_off_disk(path, root) {
-        return true;
-    }
-    let Some(mut remaining) = lexically_normalize(path) else {
+    let on_disk = |path: &Path| literal_path(path).filter(|path| !is_off_disk(path, root));
+    let Some(mut remaining) = on_disk(path) else {
         return true;
     };
     let mut resolved = PathBuf::new();
@@ -629,6 +626,7 @@ fn leads_off_disk_with(
         let mut rest = components.as_path().to_path_buf();
         match component {
             Component::CurDir => {}
+            // Only in the relative target of a link.
             Component::ParentDir => {
                 resolved.pop();
             }
@@ -636,10 +634,19 @@ fn leads_off_disk_with(
             Component::Normal(_) => {
                 resolved.push(component);
                 // Does not open what the link points to.
-                if let Ok(target) = read_link(&resolved) {
+                if let Ok(mut target) = read_link(&resolved) {
                     links += 1;
-                    if links > MAX_LINKS || is_off_disk(&target, root) {
+                    if links > MAX_LINKS {
                         return true;
+                    }
+                    if let Some(Component::Prefix(_)) = target.components().next() {
+                        // Windows takes it literally, whether or not it is shown with a prefix.
+                        let is_literal = std::path::absolute(&target)
+                            .is_ok_and(|same| same.as_os_str() == target.as_os_str());
+                        match on_disk(&target).filter(|_| is_literal) {
+                            Some(literal) => target = literal,
+                            None => return true,
+                        }
                     }
                     resolved.pop();
                     rest = target.join(rest);
@@ -648,6 +655,76 @@ fn leads_off_disk_with(
         }
         remaining = rest;
     }
+}
+
+/// Returns the metadata of what `path` leads to, or `None` if that is missing or not on a disk.
+/// The directory that `path` is in has to be known to be on one.
+///
+/// Use this and [`is_file_on_disk`] for everything in a workspace that is looked for by its name,
+/// because it may be a link to anywhere.
+pub fn metadata_on_disk(path: &Path) -> Option<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_symlink() {
+        return Some(metadata);
+    }
+    if leads_off_disk(path, path.parent()?) {
+        return None;
+    }
+    fs::metadata(path).ok()
+}
+
+/// See [`metadata_on_disk`].
+pub fn is_file_on_disk(path: &Path) -> bool {
+    metadata_on_disk(path).is_some_and(|metadata| metadata.is_file())
+}
+
+/// Returns the absolute `path` in a form that names the same file however it is opened, or `None`
+/// if there is none. Components of the result can be looked at one by one.
+///
+/// Windows removes `..` and more, such as dots at the end of names, before it looks at the disk,
+/// but only from paths without the prefix `\\?\`. A path with it that would change without it is
+/// not accepted, because many programs remove the prefix.
+#[cfg(windows)]
+pub(crate) fn literal_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    if !path.is_absolute() {
+        return None;
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    let mut components = absolute.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let kind = prefix.kind();
+    if kind.is_verbatim() {
+        // `Path` itself would already hide some of the differences.
+        let text = path.to_string_lossy();
+        let start = prefix.as_os_str().to_string_lossy();
+        let mut plain = OsString::from("C:");
+        plain.push(text.strip_prefix(&*start)?);
+        let is_share = matches!(kind, Prefix::VerbatimUNC(..));
+        let same = std::path::absolute(&plain).is_ok_and(|same| same.as_os_str() == plain);
+        return (same || is_share && plain == "C:").then_some(absolute);
+    }
+    let mut verbatim = OsString::from(r"\\?\");
+    match kind {
+        Prefix::Disk(_) => verbatim.push(prefix.as_os_str()),
+        Prefix::UNC(server, share) => {
+            for part in [r"UNC\".as_ref(), server, r"\".as_ref(), share] {
+                verbatim.push(part);
+            }
+        }
+        // A device, which has no other form.
+        _ => return Some(absolute),
+    }
+    verbatim.push(components.as_path());
+    Some(verbatim.into())
+}
+
+/// Other systems open every path as it is.
+#[cfg(not(windows))]
+pub(crate) fn literal_path(path: &Path) -> Option<PathBuf> {
+    path.is_absolute().then(|| path.to_path_buf())
 }
 
 /// Returns true if `path` names a network share or a device other than the one `root` is on.
@@ -711,29 +788,6 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     {
         a == b
     }
-}
-
-/// Removes `.`, `..` and verbatim prefixes from `path` without looking at the file system.
-/// Returns `None` if there is nothing left that a `..` could remove.
-#[cfg(windows)]
-fn lexically_normalize(path: &Path) -> Option<PathBuf> {
-    let clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
-        &path.to_string_lossy(),
-    ));
-    let mut out = PathBuf::new();
-    for comp in clean.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                _ => return None,
-            },
-            other => out.push(other),
-        }
-    }
-    Some(out)
 }
 
 fn normalize_key_path(path: &Path) -> String {
@@ -1051,6 +1105,69 @@ pub(crate) mod tests {
         assert_off_disk(r"C:\ws\src\a.ts", &links, false);
         // The name of the link is removed again before anything is opened.
         assert_off_disk(r"C:\ws\share\..\a.ts", &links, false);
+        // Which of them Windows opens like that depends on the program.
+        for path in [
+            r"\\?\C:\ws/a.ts",
+            r"\\?\C:\ws\a.ts.",
+            r"\\?\C:",
+            r"\\?\C:\ws\.\a.ts",
+        ] {
+            assert_off_disk(path, &[], true);
+        }
+        // Windows takes these paths literally and goes through the link.
+        assert_off_disk(r"\\?\C:\ws\share\..\a.ts", &links, true);
+        assert_off_disk(r"\\?\C:\ws\src\..\share\.\a.ts", &links, true);
+        // It removes dots and spaces from the ends of ordinary names only.
+        assert_off_disk(r"C:\ws\share.\a.ts", &links, true);
+        assert_off_disk(r"C:\ws\share. .", &links, true);
+    }
+
+    /// Links `link` to the directory `target` by the name of its device. Unlike a link to another
+    /// machine, everybody may create one that works.
+    #[cfg(windows)]
+    pub(crate) fn link_device(target: &Path, link: &Path) {
+        let device = format!(r"\\?\GLOBALROOT\GLOBAL??\{}", display_path(target));
+        let made = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([display_path(link), device])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_off_the_disk_are_no_git_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        let [other, repo] = ["other", "repo"].map(|name| top.join(name));
+        let package = repo.join("package");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("HEAD"), "ref: refs/heads/theirs\n").unwrap();
+        link_device(&other, &package.join(".git"));
+        // It works, but nothing in the workspace may be a reason to open it.
+        assert!(package.join(".git").join("HEAD").is_file());
+
+        assert_eq!(enclosing_checkout(&package), Some(repo.as_path()));
+        assert_eq!(resolve_workspace_root(&package).unwrap(), repo);
+        assert_eq!(resolve_git_head_path(&package), None);
+        // Neither does a `gitdir:` or a `HEAD` in a real git directory lead there.
+        fs::remove_dir(package.join(".git")).unwrap();
+        link_device(&other, &repo.join("modules"));
+        fs::write(package.join(".git"), "gitdir: ../modules\n").unwrap();
+        assert_eq!(resolve_git_head_path(&package), None);
+        let verbatim = display_path(&repo);
+        let pointer = format!("gitdir: \\\\?\\{verbatim}\\modules\\..\\modules\n");
+        fs::write(package.join(".git"), pointer).unwrap();
+        assert_eq!(resolve_git_head_path(&package), None);
+        // Files that were fine when they were opened first may be replaced by links.
+        let err = read_file(&repo.join("modules").join("HEAD"), 100).unwrap_err();
+        assert!(
+            err.to_string().contains("network share or a device"),
+            "{err}"
+        );
     }
 
     #[cfg(windows)]
@@ -1203,7 +1320,10 @@ pub(crate) mod tests {
             .last()
             .unwrap();
         assert!(resolve_nonexistent_path(&root.join("missing.py")).is_some());
-        assert_eq!(resolve_nonexistent_path(&root.join("../missing.py")), None);
+        let above = resolve_nonexistent_path(&root.join("../missing.py"));
+        // Windows stays where it is.
+        let expected = cfg!(windows).then(|| canonicalize_best_effort(root).join("missing.py"));
+        assert_eq!(above, expected);
 
         #[cfg(windows)]
         for path in [
@@ -1354,19 +1474,21 @@ pub(crate) mod tests {
     #[test]
     fn windows_spellings_of_missing_files_are_recognized() {
         for (path, expected) in [
-            (r"C:\ws\a\..\.\b.py", Some(r"C:\ws\b.py")),
-            (r"\\?\C:\ws\a/../../b.py", Some(r"C:\b.py")),
-            (r"\\host\share\a\..\b.py", Some(r"\\host\share\b.py")),
-            (r"\\?\UNC\host\share\a\..\b.py", Some(r"\\host\share\b.py")),
-            (r"C:\ws\..\..\b.py", None),
-            (r"\\?\C:\ws\..\..\b.py", None),
-            (r"\\host\share\a\..\..\b.py", None),
-            (r"\\?\UNC\host\share\a\..\..\b.py", None),
+            (r"C:\ws\a\..\.\b.py", Some(r"\\?\C:\ws\b.py")),
+            (r"C:/ws/b.py. .", Some(r"\\?\C:\ws\b.py")),
+            (r"C:\ws\..\..\b.py", Some(r"\\?\C:\b.py")),
+            (r"\\host\share\..\b.py", Some(r"\\?\UNC\host\share\b.py")),
+            (r"\\?\C:\ws\b.py", Some(r"\\?\C:\ws\b.py")),
+            (r"\\?\UNC\host\share", Some(r"\\?\UNC\host\share")),
+            (r"\\?\C:\ws\a/../b.py", None),
+            (r"\\?\C:\ws\b.py.", None),
+            (r"\\?\UNC\host\share\a\..\b.py", None),
             (r"C:..\b.py", None),
-            (r"C:a\..\..\b.py", None),
+            (r"b.py", None),
         ] {
-            let normalized = lexically_normalize(Path::new(path));
-            assert_eq!(normalized.as_deref(), expected.map(Path::new), "{path}");
+            let literal = literal_path(Path::new(path));
+            let text = literal.as_deref().map(|path| path.as_os_str());
+            assert_eq!(text, expected.map(std::ffi::OsStr::new), "{path}");
         }
 
         let tmp = tempfile::tempdir().unwrap();
