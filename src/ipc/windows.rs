@@ -679,9 +679,10 @@ mod tests {
     async fn only_the_current_user_may_open_the_pipe() {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Security::Authorization::{
-            ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSidToSidW,
+            GetSecurityInfo, SE_KERNEL_OBJECT,
         };
-        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::Win32::Security::{EqualSid, DACL_SECURITY_INFORMATION, PSID};
 
         let name = format!(r"\\.\pipe\fastlsp-test-{}", std::process::id());
         let pipe = create_pipe_server_at(&name, true).unwrap();
@@ -715,9 +716,32 @@ mod tests {
             LocalFree(sd);
             access
         };
-        // `FA` is what `GA` means for a pipe.
-        let expected = format!("D:P(A;;FA;;;{})", current_user_sid_string().unwrap());
-        assert_eq!(access.trim_end_matches('\0'), expected);
+        // One entry and nothing else; `FA` is what `GA` means for a pipe.
+        let access = access.trim_end_matches('\0');
+        let trustee = access
+            .strip_prefix("D:P(A;;FA;;;")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("unexpected access list: {access}"));
+        // Windows may abbreviate a SID, such as `LA` for the built-in Administrator, so compare
+        // the accounts rather than their text. A second entry would not parse as a SID.
+        let sid = |text: &str| {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut sid: PSID = ptr::null_mut();
+            // SAFETY: `wide` is nul-terminated and `sid` is a valid out pointer.
+            let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) };
+            assert_ne!(ok, 0, "not an account: {text}");
+            sid
+        };
+        let granted = sid(trustee);
+        let current = sid(&current_user_sid_string().unwrap());
+        // SAFETY: both SIDs are valid until they are freed, once each, right after.
+        let same = unsafe {
+            let same = EqualSid(granted, current) != 0;
+            LocalFree(granted.cast());
+            LocalFree(current.cast());
+            same
+        };
+        assert!(same, "the pipe grants access to another account: {access}");
     }
 
     #[test]
