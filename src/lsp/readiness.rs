@@ -15,7 +15,6 @@ use tokio::time::timeout;
 
 use crate::error::{FastLspError, Result};
 use crate::lsp::client::LspClient;
-use crate::lsp::compiler::CompilerRuns;
 
 /// Notification of `rust-analyzer` telling whether it has work left, sent to clients that
 /// ask for it with [`SERVER_STATUS_CAPABILITY`].
@@ -49,15 +48,6 @@ pub enum ServerReadiness {
     Cold,
     Indexing,
     Ready,
-}
-
-/// What a server that sends [`SERVER_STATUS_METHOD`] thinks of the project, apart from `ok`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerHealth {
-    /// Works with restrictions, for example without build scripts.
-    Warning,
-    /// Does not work, for example because of an invalid manifest.
-    Error,
 }
 
 /// How a server lets its clients know that it has loaded the project.
@@ -117,9 +107,6 @@ pub struct ProgressTracker {
     settle_count: u64,
     settled_at: Option<Instant>,
     generation: u64,
-    /// Latest `health` and its explanation, unless everything is fine.
-    health: Option<(ServerHealth, String)>,
-    compiler_runs: CompilerRuns,
     config_problem: ConfigProblem,
 }
 
@@ -243,21 +230,6 @@ impl ProgressTracker {
         self.generation
     }
 
-    /// Returns what is wrong with the project according to the server.
-    pub fn health(&self) -> Option<(ServerHealth, &str)> {
-        self.health
-            .as_ref()
-            .map(|(health, message)| (*health, message.as_str()))
-    }
-
-    pub fn compiler_runs(&self) -> &CompilerRuns {
-        &self.compiler_runs
-    }
-
-    pub(crate) fn forget_compiler_runs(&mut self) {
-        self.compiler_runs.clear();
-    }
-
     /// Returns why the server does not follow the configuration of the project.
     pub fn config_problem(&self) -> Option<&str> {
         self.config_problem.message.as_deref()
@@ -285,7 +257,6 @@ impl ProgressTracker {
 
     /// Processes a `$/progress` notification payload. Only `begin` has a `title`.
     pub fn on_progress(&mut self, token: String, kind: &str, title: &str) {
-        self.compiler_runs.on_progress(&token, kind);
         if !self.tracks_progress() {
             self.announced_tokens.remove(&token);
             // Unlike single requests, the analysis of open files has no title.
@@ -326,27 +297,6 @@ impl ProgressTracker {
             return;
         };
         self.seen_progress = true;
-        let health = match params.get("health").and_then(Value::as_str) {
-            Some("warning") => Some(ServerHealth::Warning),
-            Some("error") => Some(ServerHealth::Error),
-            _ => None,
-        };
-        self.health = health.map(|health| {
-            let message = params["message"].as_str().unwrap_or_default();
-            // The first lines say what went wrong, the others quote a command and its output.
-            let lines: Vec<&str> = message
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .take(2)
-                .collect();
-            let message = if lines.is_empty() {
-                "the language server reports a problem with the project".to_string()
-            } else {
-                lines.join(" ")
-            };
-            (health, message)
-        });
         if self.quiescent.replace(quiescent) == Some(quiescent) {
             return;
         }

@@ -6,26 +6,39 @@
 mod support;
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 use std::process::{ExitCode, Output, Stdio};
+use std::time::{Duration, Instant};
 
+use fastlsp::lsp::diagnostics::DiagnosticsSummary;
 use fastlsp::lsp::verdict::CheckStatus;
 use fastlsp::tools::check::format_check_text;
 use serde_json::{json, Value};
-use support::{messages, wait_until, Cli, Daemon, Workspace};
+use support::{wait_until, Cli, Daemon, Workspace};
 
 const TESTS: &[(&str, fn())] = &[
     (
-        "early_hints_do_not_stand_in_for_the_compiler",
-        early_hints_do_not_stand_in_for_the_compiler,
+        "an_error_is_found_and_its_correction_as_well",
+        an_error_is_found_and_its_correction_as_well,
     ),
     (
         "running_compiler_is_partial_and_never_clean",
         running_compiler_is_partial_and_never_clean,
     ),
     (
+        "concurrent_checks_share_a_compiler_run",
+        concurrent_checks_share_a_compiler_run,
+    ),
+    (
+        "stopped_daemon_ends_the_compiler",
+        stopped_daemon_ends_the_compiler,
+    ),
+    (
         "broken_project_is_unavailable",
         broken_project_is_unavailable,
+    ),
+    (
+        "failed_build_script_is_partial",
+        failed_build_script_is_partial,
     ),
     (
         "broken_callers_make_the_result_partial",
@@ -36,12 +49,28 @@ const TESTS: &[(&str, fn())] = &[
         edits_during_a_compiler_run_are_never_called_clean,
     ),
     (
-        "late_compiler_log_is_waited_for",
-        late_compiler_log_is_waited_for,
+        "files_outside_of_every_crate_are_partial",
+        files_outside_of_every_crate_are_partial,
     ),
     (
-        "missing_compiler_log_is_partial",
-        missing_compiler_log_is_partial,
+        "directories_are_only_complete_if_every_file_was_compiled",
+        directories_are_only_complete_if_every_file_was_compiled,
+    ),
+    (
+        "errors_elsewhere_do_not_hide_a_failed_build_script",
+        errors_elsewhere_do_not_hide_a_failed_build_script,
+    ),
+    (
+        "mistakes_in_the_configuration_of_any_package_are_reported",
+        mistakes_in_the_configuration_of_any_package_are_reported,
+    ),
+    (
+        "only_the_package_of_the_file_is_compiled",
+        only_the_package_of_the_file_is_compiled,
+    ),
+    (
+        "variables_of_the_client_reach_the_compiler",
+        variables_of_the_client_reach_the_compiler,
     ),
     (
         "directory_check_covers_every_file",
@@ -65,6 +94,10 @@ const TESTS: &[(&str, fn())] = &[
         hook_states_its_status_on_every_outcome,
     ),
     (
+        "hook_does_not_wait_longer_than_told",
+        hook_does_not_wait_longer_than_told,
+    ),
+    (
         "failed_checks_state_that_nothing_was_checked",
         failed_checks_state_that_nothing_was_checked,
     ),
@@ -74,182 +107,399 @@ fn main() -> ExitCode {
     support::run(TESTS)
 }
 
-const HINT: &str = "code is inactive due to #[cfg] directives";
-
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Client of a Rust project, which finds the server on its `PATH`.
-fn rust_cli(workspace: &Workspace, bin: &Path, limit_secs: u64) -> impl Fn(&[&str]) -> Output {
-    let cli = Cli::with_indexing_timeout(workspace, limit_secs);
-    let own_path = std::env::var_os("PATH").unwrap_or_default();
-    let dirs = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&own_path));
-    let path = std::env::join_paths(dirs).expect("join PATH");
-    move |args| {
-        let mut command = cli.command(args);
-        command.env("PATH", &path).output().expect("run fastlsp")
-    }
+type Task = tokio::task::JoinHandle<fastlsp::ipc::IpcResponse>;
+
+/// Starts a check of `file`, or of the whole workspace next to it.
+fn start_check(daemon: &Daemon, workspace: &Workspace, file: &str, whole: bool) -> Task {
+    let root = workspace.root();
+    let params = json!({
+        "file": root.join(file),
+        "workspace_root": root,
+        "workspace_wide": whole,
+        "directory": whole.then_some(root),
+        "files": [root.join(file)],
+    });
+    daemon.start_exactly(None, "lsp/check", params)
 }
 
-/// The server answers at once with a hint, and the compiler finds the error a moment later.
-fn early_hints_do_not_stand_in_for_the_compiler() {
-    let (workspace, bin) = Workspace::rust("compiles");
+fn finish(daemon: &Daemon, task: Task) -> DiagnosticsSummary {
+    let response = daemon.runtime.block_on(task).expect("request task");
+    let result = response.result.as_ref();
+    let result = result.unwrap_or_else(|| panic!("{response:?}"));
+    serde_json::from_value(result.clone()).expect("summary")
+}
+
+fn an_error_is_found_and_its_correction_as_well() {
+    let workspace = Workspace::cargo();
     let daemon = Daemon::new();
-    for round in 0..3 {
-        for (text, found) in [
-            ("broken", vec!["lib.rs is broken", HINT]),
-            ("fine", vec![HINT]),
-        ] {
-            let file = workspace.write("lib.rs", &format!("// {text} {round}\n"));
-            let params = json!({ "file": file });
-            let request = daemon.start_from(Some(&bin), "lsp/check", params);
-            let response = daemon.runtime.block_on(request).expect("request task");
-            let summary: fastlsp::lsp::diagnostics::DiagnosticsSummary =
-                serde_json::from_value(response.result.expect("result")).expect("summary");
-            let mut reported = messages(&summary);
-            reported.sort_by_key(|message| *message == HINT);
-            assert_eq!(reported, found, "round {round}");
-            assert_eq!(summary.status, CheckStatus::Complete);
-            assert!(!summary.indexing);
-        }
+    for round in 0..2 {
+        // Only the borrow checker finds this.
+        let text = format!(
+            "pub fn moved(text: String) -> usize {{\n    drop(text);\n    text.len() + {round}\n}}\n"
+        );
+        workspace.write("src/lib.rs", &text);
+        let found = finish(
+            &daemon,
+            start_check(&daemon, &workspace, "src/lib.rs", false),
+        );
+        assert_eq!(found.status, CheckStatus::Complete, "{found:?}");
+        assert_eq!(found.package.as_deref(), Some("demo"));
+        let error = &found.diagnostics[0];
+        assert_eq!(error.code.as_deref(), Some("E0382"));
+        assert_eq!(
+            (error.range.start.line, error.range.start.character),
+            (2, 4)
+        );
+
+        workspace.write(
+            "src/lib.rs",
+            &text.replace("drop(text)", "drop(text.clone())"),
+        );
+        let fixed = finish(
+            &daemon,
+            start_check(&daemon, &workspace, "src/lib.rs", false),
+        );
+        assert_eq!(fixed.status, CheckStatus::Complete, "{fixed:?}");
+        assert!(!fixed.indexing && fixed.diagnostics.is_empty(), "{fixed:?}");
     }
+    // No language server is needed for this.
+    assert!(daemon.server_pids().is_empty());
 }
 
 fn running_compiler_is_partial_and_never_clean() {
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// broken\n");
-    workspace.signal("hold-compiler");
-    let run = rust_cli(&workspace, &bin, 2);
+    let workspace = Workspace::cargo();
+    workspace.write("src/lib.rs", "pub fn wrong() -> u8 {\n    \"\"\n}\n");
+    workspace.signal("hold");
+    let cli = Cli::with_indexing_timeout(&workspace, 1);
 
-    let check = run(&["check", "lib.rs"]);
+    let check = cli.run(&["check", "src/lib.rs"]);
     assert_eq!(check.status.code(), Some(3), "{check:?}");
     let text = stdout(&check);
     assert!(!text.contains("No diagnostics."), "{text}");
     assert!(
-        text.contains("[status: partial | scope: file lib.rs only | "),
+        text.contains(
+            "[status: partial | scope: file src/lib.rs only, compiled with package demo | "
+        ),
         "{text}"
     );
 
-    let hook = run(&["hook", "--file", "lib.rs"]);
+    let hook = cli.run(&["hook", "--file", "src/lib.rs"]);
     assert_eq!(hook.status.code(), Some(3), "{hook:?}");
     let text = stdout(&hook);
     assert!(
-        text.starts_with("[fastlsp] partial: no verdict on lib.rs (only this file): "),
+        text.starts_with("[fastlsp] partial: no verdict on src/lib.rs (only this file, compiled with package demo): "),
         "{text}"
     );
 
-    let json = run(&["check", "lib.rs", "--json"]);
+    let json = cli.run(&["check", "src/lib.rs", "--json"]);
     assert_eq!(json.status.code(), Some(3), "{json:?}");
     let report: Value = serde_json::from_slice(&json.stdout).expect("JSON report");
     assert_eq!(report["status"], "partial");
     assert_eq!(report["indexing"], true);
     assert_eq!(report["scope"]["kind"], "file");
+    assert_eq!(report["scope"]["package"], "demo");
+
+    // The compiler goes on, so that waiting pays off.
+    wait_until("compiler run", || workspace.compiler_runs() == 1);
+    workspace.clear_signal("hold");
+    wait_until("result", || {
+        let check = cli.run(&["check", "src/lib.rs"]);
+        check.status.code() == Some(0) && stdout(&check).contains("mismatched types")
+    });
+}
+
+fn concurrent_checks_share_a_compiler_run() {
+    let workspace = Workspace::cargo();
+    workspace.signal("hold");
+    let daemon = Daemon::new();
+    let first = start_check(&daemon, &workspace, "src/lib.rs", false);
+    wait_until("compiler run", || workspace.compiler_runs() == 1);
+    // This run may already have read the files, so it is of no use for those who ask now.
+    workspace.write("src/lib.rs", "pub fn wrong() -> u8 {\n    \"\"\n}\n");
+    let others = [(); 3].map(|()| start_check(&daemon, &workspace, "src/lib.rs", false));
+    std::thread::sleep(Duration::from_millis(100));
+    workspace.clear_signal("hold");
+    for task in others.into_iter().chain([first]) {
+        let summary = finish(&daemon, task);
+        assert_eq!(summary.status, CheckStatus::Complete, "{summary:?}");
+        assert!(summary.has_errors(), "{summary:?}");
+    }
+    // The first one may have to look again.
+    let runs = workspace.compiler_runs();
+    assert!((2..=3).contains(&runs), "{runs} runs");
+}
+
+fn stopped_daemon_ends_the_compiler() {
+    let workspace = Workspace::cargo();
+    workspace.signal("hold");
+    let cli = Cli::with_indexing_timeout(&workspace, 1);
+    let check = cli.run(&["check", "src/lib.rs"]);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    wait_until("compiler run", || workspace.helper_is_running());
+    let stop = cli.run(&["stop"]);
+    assert!(stop.status.success(), "{stop:?}");
+    wait_until("end of the compiler", || !workspace.helper_is_running());
 }
 
 fn broken_project_is_unavailable() {
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// fine\n");
-    workspace.signal("broken-project");
-    let run = rust_cli(&workspace, &bin, 10);
-    let check = run(&["check", "lib.rs"]);
+    let workspace = Workspace::cargo();
+    workspace.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nedition = \"1066\"\n",
+    );
+    let cli = Cli::new(&workspace);
+    let check = cli.run(&["check", "src/lib.rs"]);
     assert_eq!(check.status.code(), Some(1), "{check:?}");
     let text = stdout(&check);
     assert!(text.contains("[status: unavailable"), "{text}");
-    assert!(text.contains("failed to load manifest"), "{text}");
-    let hook = run(&["hook", "--file", "lib.rs"]);
+    assert!(text.contains("failed to parse manifest"), "{text}");
+    let hook = cli.run(&["hook", "--file", "src/lib.rs"]);
     assert_eq!(hook.status.code(), Some(1), "{hook:?}");
     let text = stdout(&hook);
     assert!(
-        text.starts_with("[fastlsp] unavailable: lib.rs was not checked: "),
+        text.starts_with("[fastlsp] unavailable: src/lib.rs was not checked: "),
         "{text}"
     );
+}
+
+fn failed_build_script_is_partial() {
+    let workspace = Workspace::cargo();
+    workspace.signal("fail-build");
+    let daemon = Daemon::new();
+    for whole in [false, true] {
+        let task = start_check(&daemon, &workspace, "src/lib.rs", whole);
+        let summary = finish(&daemon, task);
+        assert_eq!(summary.status, CheckStatus::Partial, "{summary:?}");
+        let reason = summary.reason.expect("reason");
+        assert!(reason.contains("custom build command"), "{reason}");
+    }
 }
 
 /// The file itself has no error, but the compiler stopped at one of its callers.
 fn broken_callers_make_the_result_partial() {
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// fine\n");
-    workspace.write("caller.rs", "// broken\n");
-    let run = rust_cli(&workspace, &bin, 10);
-    let check = run(&["check", "lib.rs"]);
+    let workspace = Workspace::cargo();
+    workspace.write("src/lib.rs", "mod caller;\nmod fine;\n");
+    workspace.write("src/fine.rs", "pub fn rate() {}\n");
+    workspace.write(
+        "src/caller.rs",
+        "pub fn call() -> u8 {\n    crate::fine::rate()\n}\n",
+    );
+    let check = Cli::new(&workspace).run(&["check", "src/fine.rs"]);
     assert_eq!(check.status.code(), Some(3), "{check:?}");
     let text = stdout(&check);
+    // Both the library and its tests are compiled, which is no second error.
     assert!(
         text.contains("[note: 1 error in other files, first "),
         "{text}"
     );
-    assert!(text.contains("caller.rs is broken"), "{text}");
+    assert!(text.contains("caller.rs"), "{text}");
     assert!(text.contains("[status: partial"), "{text}");
 }
 
-/// The first check starts the compiler, which reads the files before the edit. Another check then
-/// syncs the edit, so that the first one finds nothing left to send.
+/// The run has compiled `base` before the edit, and finishes without an error.
 fn edits_during_a_compiler_run_are_never_called_clean() {
-    const RUN: &str = "rust-analyzer/runFlycheck";
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// fine\n");
-    workspace.write("caller.rs", "// fine\n");
-    let root = workspace.root().to_path_buf();
-    let file = root.join("lib.rs");
+    let workspace = Workspace::cargo();
     let daemon = Daemon::new();
-    let start = |params: Value| daemon.start_from(Some(&bin), "lsp/check", params);
-    let finish = |task: tokio::task::JoinHandle<fastlsp::ipc::IpcResponse>| -> fastlsp::lsp::diagnostics::DiagnosticsSummary {
-        let response =
-            daemon.runtime.block_on(task).expect("request task");
-        serde_json::from_value(response.result.expect("result")).expect("summary")
-    };
-    let of_file = json!({ "file": file });
-    let of_directory = json!({ "file": file, "workspace_wide": true, "directory": root });
-    finish(start(of_file.clone()));
+    for whole in [false, true] {
+        workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    1\n}\n");
+        workspace.signal("hold");
+        let runs = workspace.compiler_runs();
+        let task = start_check(&daemon, &workspace, "src/lib.rs", whole);
+        wait_until("compiler run", || workspace.compiler_runs() > runs);
+        workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    \"\"\n}\n");
+        workspace.clear_signal("hold");
+        let summary = finish(&daemon, task);
+        assert_eq!(summary.status, CheckStatus::Partial, "{summary:?}");
+        let error = if whole {
+            summary.diagnostics.first()
+        } else {
+            summary.first_error_elsewhere.as_ref()
+        };
+        let error = error.unwrap_or_else(|| panic!("no error: {summary:?}"));
+        assert!(error.message.starts_with("mismatched types"), "{error:?}");
+    }
+}
 
-    for (params, edited) in [(&of_file, "lib.rs"), (&of_directory, "caller.rs")] {
-        for _ in 0..3 {
-            workspace.write(edited, "// fine\n");
-            let runs = workspace.count(RUN);
-            let first = start(params.clone());
-            wait_until("compiler run", || workspace.count(RUN) > runs);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            workspace.write(edited, "// broken\n");
-            let second = start(params.clone());
-            for summary in [finish(first), finish(second)] {
-                let error = format!("{edited} is broken");
-                assert_eq!(summary.status, CheckStatus::Complete, "{summary:?}");
-                assert!(messages(&summary).contains(&error.as_str()), "{summary:?}");
-            }
+fn files_outside_of_every_crate_are_partial() {
+    let workspace = Workspace::cargo();
+    workspace.write(
+        "src/lib.rs",
+        "#[path = \"my mod.rs\"]\nmod mine;\n#[cfg(not(any(unix, windows)))]\nmod other;\n",
+    );
+    workspace.write("examples/show.rs", "fn main() {}\n");
+    let daemon = Daemon::new();
+    for (file, status) in [
+        ("src/my mod.rs", CheckStatus::Complete),
+        ("examples/show.rs", CheckStatus::Complete),
+        ("build.rs", CheckStatus::Complete),
+        ("src/other.rs", CheckStatus::Partial),
+        ("src/forgotten.rs", CheckStatus::Partial),
+    ] {
+        if status == CheckStatus::Partial {
+            workspace.write(file, "this is no code\n");
+        } else if file == "src/my mod.rs" {
+            workspace.write(file, "pub fn mine() {}\n");
         }
+        let summary = finish(&daemon, start_check(&daemon, &workspace, file, false));
+        assert_eq!(summary.status, status, "{file}: {summary:?}");
     }
 }
 
-fn late_compiler_log_is_waited_for() {
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// fine\n");
-    workspace.signal("late-log");
-    let run = rust_cli(&workspace, &bin, 20);
-    for _ in 0..2 {
-        // Puts the log ahead of what the server announced.
-        workspace.signal("silent-run");
-        workspace.write("tool.rs", "// fine\n");
-        let check = run(&["check", "lib.rs"]);
-        assert_eq!(check.status.code(), Some(0), "{check:?}");
-        workspace.write("tool.rs", "// unlocated\n");
-        let check = run(&["check", "lib.rs"]);
-        assert_eq!(check.status.code(), Some(3), "{check:?}");
-        let text = stdout(&check);
-        assert!(text.contains("tool.rs is unlocated"), "{text}");
+fn directories_are_only_complete_if_every_file_was_compiled() {
+    let workspace = Workspace::cargo();
+    let cli = Cli::new(&workspace);
+    let check = |dir: &str, code: i32| {
+        let check = cli.run(&["check", dir]);
+        assert_eq!(check.status.code(), Some(code), "{check:?}");
+        stdout(&check)
+    };
+    let text = check(".", 0);
+    assert!(
+        text.contains("[status: complete | scope: 3 of 3 files in "),
+        "{text}"
+    );
+
+    let forgotten = workspace.write("src/forgotten.rs", "this is no code\n");
+    for (dir, scope) in [(".", "3 of 4 files in "), ("src", "1 of 2 files in ")] {
+        let text = check(dir, 3);
+        assert!(!text.contains("No diagnostics."), "{text}");
+        assert!(
+            text.contains(&format!("[status: partial | scope: {scope}")),
+            "{text}"
+        );
+        assert!(text.contains("1 file affected, first "), "{text}");
+        assert!(text.contains("forgotten.rs: "), "{text}");
     }
+
+    // An error in another file is no excuse.
+    workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    \"\"\n}\n");
+    let text = check(".", 3);
+    assert!(text.contains("mismatched types"), "{text}");
+    assert!(
+        text.contains("[status: partial | scope: 1 of 4 files in "),
+        "{text}"
+    );
+
+    std::fs::remove_file(forgotten).expect("delete file");
+    // Clients of 0.7.2 do not say which files they mean, so nobody knows whether all are covered.
+    let daemon = Daemon::new();
+    let params = json!({
+        "file": workspace.root().join("src/lib.rs"),
+        "workspace_root": workspace.root(),
+        "workspace_wide": true,
+        "directory": workspace.root(),
+    });
+    let summary = finish(&daemon, daemon.start_exactly(None, "lsp/check", params));
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("version of the client"), "{summary:?}");
+    assert_eq!(summary.status, CheckStatus::Partial, "{summary:?}");
+
+    workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    1\n}\n");
+    check(".", 0);
 }
 
-fn missing_compiler_log_is_partial() {
-    let (workspace, bin) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "// fine\n");
-    workspace.signal("no-log");
-    let run = rust_cli(&workspace, &bin, 20);
-    let check = run(&["check", "lib.rs"]);
+/// `demo` is never compiled because of its build script, and `other` has an error.
+fn errors_elsewhere_do_not_hide_a_failed_build_script() {
+    let workspace = Workspace::cargo();
+    let manifest = std::fs::read_to_string(workspace.root().join("Cargo.toml")).expect("read");
+    let manifest = manifest.replace("[workspace]\n", "[workspace]\nmembers = [\"other\"]\n");
+    workspace.write("Cargo.toml", &manifest);
+    workspace.write(
+        "other/Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let wrong = "pub fn wrong() -> u8 {\n    \"\"\n}\n";
+    workspace.write("other/src/lib.rs", wrong);
+    workspace.write("src/lib.rs", wrong);
+    workspace.signal("fail-build");
+    let check = Cli::new(&workspace).run(&["check", "."]);
     assert_eq!(check.status.code(), Some(3), "{check:?}");
     let text = stdout(&check);
-    assert!(!text.contains("No diagnostics."), "{text}");
-    assert!(text.contains("the log of rust-analyzer"), "{text}");
+    assert!(text.contains("mismatched types"), "{text}");
+    assert!(text.contains("[status: partial"), "{text}");
+    assert!(text.contains("custom build command"), "{text}");
+}
+
+fn mistakes_in_the_configuration_of_any_package_are_reported() {
+    let workspace = Workspace::cargo();
+    workspace.write("base/fastlsp.toml", "[servers.rust]\npresset = \"x\"\n");
+    let cli = Cli::new(&workspace);
+    let expect_mistake = |target: &str| {
+        let check = cli.run(&["check", target]);
+        assert_eq!(check.status.code(), Some(1), "{target}: {check:?}");
+        let text = stdout(&check);
+        assert!(text.contains("unknown key 'presset'"), "{text}");
+    };
+    // The first file of the directory belongs to another package.
+    for target in [".", "base", "base/src/lib.rs"] {
+        expect_mistake(target);
+    }
+    // It is not the configuration of this file.
+    let other = cli.run(&["check", "src/lib.rs"]);
+    assert_eq!(other.status.code(), Some(0), "{other:?}");
+
+    // The directory of a workspace without a package of its own.
+    std::fs::rename(
+        workspace.root().join("base/fastlsp.toml"),
+        workspace.root().join("fastlsp.toml"),
+    )
+    .expect("move configuration");
+    workspace.write("Cargo.toml", "[workspace]\nmembers = [\"base\"]\n");
+    for file in ["src/lib.rs", "build.rs"] {
+        std::fs::remove_file(workspace.root().join(file)).expect("delete file");
+    }
+    expect_mistake(".");
+}
+
+/// `default-members` make Cargo check another package in the same directory.
+fn only_the_package_of_the_file_is_compiled() {
+    let workspace = Workspace::cargo();
+    let manifest = std::fs::read_to_string(workspace.root().join("Cargo.toml")).expect("read");
+    let manifest = manifest.replace(
+        "[workspace]\n",
+        "[workspace]\ndefault-members = [\"base\"]\n",
+    );
+    workspace.write("Cargo.toml", &manifest);
+    workspace.write("base/tests/broken.rs", "this is no code\n");
+    let daemon = Daemon::new();
+    for (file, package, has_errors) in [
+        ("src/lib.rs", "demo", false),
+        ("base/tests/broken.rs", "base", true),
+    ] {
+        let summary = finish(&daemon, start_check(&daemon, &workspace, file, false));
+        assert_eq!(summary.status, CheckStatus::Complete, "{summary:?}");
+        assert_eq!(summary.package.as_deref(), Some(package));
+        assert_eq!(summary.has_errors(), has_errors, "{summary:?}");
+    }
+    let all = finish(
+        &daemon,
+        start_check(&daemon, &workspace, "src/lib.rs", true),
+    );
+    assert_eq!(all.package, None);
+    assert!(all.has_errors(), "{all:?}");
+}
+
+fn variables_of_the_client_reach_the_compiler() {
+    let workspace = Workspace::cargo();
+    workspace.write(
+        "src/lib.rs",
+        "#[cfg(strict)]\ncompile_error!(\"too strict\");\n",
+    );
+    let cli = Cli::new(&workspace);
+    for strict in [false, true, false] {
+        let mut check = cli.command(&["check", "src/lib.rs"]);
+        if strict {
+            let flags = std::env::var("RUSTFLAGS").unwrap_or_default();
+            check.env("RUSTFLAGS", format!("{flags} --cfg strict"));
+        }
+        let check = check.output().expect("run fastlsp");
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+        assert_eq!(stdout(&check).contains("too strict"), strict, "{check:?}");
+    }
 }
 
 fn directory_check_covers_every_file() {
@@ -400,6 +650,26 @@ fn hook_states_its_status_on_every_outcome() {
     );
 }
 
+fn hook_does_not_wait_longer_than_told() {
+    let rust = Workspace::cargo();
+    rust.signal("hold");
+    // This server never gets to the end of loading.
+    let typescript = Workspace::new("loads");
+    typescript.write("main.ts", "export const a = 1;\n");
+    for (workspace, file) in [(&rust, "src/lib.rs"), (&typescript, "main.ts")] {
+        let cli = Cli::new(workspace);
+        let started = Instant::now();
+        let hook = cli.run(&["hook", "--file", file, "--max-wait", "1"]);
+        let elapsed = started.elapsed();
+        assert_eq!(hook.status.code(), Some(3), "{hook:?}");
+        let expected = format!(
+            "[fastlsp] partial: no verdict on {file} (only this file): no answer within 1 s"
+        );
+        assert!(stdout(&hook).starts_with(&expected), "{hook:?}");
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    }
+}
+
 fn failed_checks_state_that_nothing_was_checked() {
     let workspace = Workspace::new("analyzes-text");
     workspace.write("fine.ts", "export const a = 1;\n");
@@ -447,7 +717,7 @@ fn failed_checks_state_that_nothing_was_checked() {
     server.wait().expect("MCP server exits");
 
     // An answer of a daemon that does not know about statuses is never called clean.
-    let old: fastlsp::lsp::diagnostics::DiagnosticsSummary = serde_json::from_value(
+    let old: DiagnosticsSummary = serde_json::from_value(
         json!({ "diagnostics": [], "total_count": 0, "truncated_count": 0 }),
     )
     .expect("summary of an earlier version");

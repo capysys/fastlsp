@@ -94,7 +94,7 @@ const RUST_USER = "use crate::price::total;\n\npub fn sum(items: &[i64]) -> i64 
 const RUST_PRICE = "pub fn total(net: i64) -> i64 {\n    net + net / 5\n}\n";
 const rust = (body) => ({ "src/cart.rs": `${RUST_USER}\n${body}\n` });
 const RUST = {
-  tools: { "rust-analyzer": find("rust-analyzer"), cargo: find("cargo") },
+  tools: { cargo: find("cargo") },
   base: {
     "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n',
     "src/lib.rs": "pub mod cart;\npub mod price;\n",
@@ -433,8 +433,6 @@ function summarize(name, records) {
 //
 // `busy` makes every check take at least `BUSY_MS`, however fast the machine is, by passing `fresh`
 // the amount of work. Otherwise checks end before the edit, and no answer is about the broken code.
-//
-// `slowLog` delays the log of the server by that many milliseconds.
 
 const FROZEN_TIME = new Date("2026-01-01T00:00:00Z");
 
@@ -500,7 +498,8 @@ const REGRESSIONS = [
   { ecosystem: "rust", name: "workspace without git, error in a test of another crate", base: RUST_MEMBERS, broken: { "b/tests/uses.rs": '#[test]\nfn uses() {\n    let two: i64 = "2";\n    assert_eq!(b::b(), two);\n}\n' }, target: "." },
   { ecosystem: "rust", name: "workspace without git, errors in both crates", base: RUST_MEMBERS, broken: { "a/src/lib.rs": 'pub fn a() -> i64 {\n    "1"\n}\n', "b/src/lib.rs": "pub fn b() -> i64 {\n    missing\n}\n" }, target: "." },
   { ecosystem: "rust", name: "edit of the same size", base: { ...RUST.base, "src/price.rs": "pub fn total(net: i64) -> i64 {\n    net + 10\n}\n" }, broken: { "src/price.rs": 'pub fn total(net: i64) -> i64 {\n    net + ""\n}\n' }, target: "src/price.rs" },
-  { ecosystem: "rust", name: "error without location, log of the server delayed", base: { ...RUST.base, "src/bin/tool.rs": "fn main() {}\n" }, broken: { "src/bin/tool.rs": "#![no_std]\n#![no_main]\n" }, target: "src/cart.rs", slowLog: 2000 },
+  { ecosystem: "rust", name: "error without location in another target", base: { ...RUST.base, "src/bin/tool.rs": "fn main() {}\n" }, broken: { "src/bin/tool.rs": "#![no_std]\n#![no_main]\n" }, target: "src/cart.rs" },
+  { ecosystem: "rust", name: "failing build script", base: { ...RUST.base, "build.rs": "fn main() {}\n" }, broken: { "build.rs": "fn main() {\n    std::process::exit(1);\n}\n" }, target: "src/cart.rs" },
   { ecosystem: "typescript", name: "function deleted that is still used", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/tax.ts": "export const due = tax();\n\n// Since 2026\n\nexport function tax(): number {\n  return 1;\n}\n" }, broken: { "src/tax.ts": "export const due = tax();\n" }, target: "src/tax.ts" },
   { ecosystem: "typescript", name: "same size and time, file itself", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": "export const rate: number = 12345;\n" }, broken: { "src/rates.ts": 'export const rate: number = "123";\n' }, target: "src/rates.ts", frozen: true },
   { ecosystem: "typescript", name: "same size and time, open dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts", warm: ["src/rates.ts"], frozen: true },
@@ -512,27 +511,6 @@ const REGRESSIONS = [
   { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", warm: ["rates.py"], frozen: true },
   { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", frozen: true },
 ];
-
-/** Puts a `rust-analyzer` first on the path whose log arrives later than its messages. */
-function delayLog(worker, server, delay) {
-  const bin = path.join(worker.dir, "..", "slow-log");
-  fs.mkdirSync(bin);
-  const script = path.join(bin, "proxy.mjs");
-  fs.writeFileSync(
-    script,
-    `import { spawn } from "node:child_process";
-const child = spawn(${JSON.stringify(server)}, process.argv.slice(2), { stdio: ["inherit", "inherit", "pipe"], windowsHide: true });
-child.stderr.on("data", (chunk) => setTimeout(() => process.stderr.write(chunk), ${delay}));
-child.on("close", (code) => setTimeout(() => process.exit(code ?? 1), ${2 * delay}));
-`,
-  );
-  if (WINDOWS) {
-    fs.writeFileSync(path.join(bin, "rust-analyzer.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
-  } else {
-    fs.writeFileSync(path.join(bin, "rust-analyzer"), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
-  }
-  worker.env.PATH = [bin, worker.env.PATH].join(path.delimiter);
-}
 
 async function runRegression(regression, index, temp) {
   const ecosystem = ECOSYSTEMS[regression.ecosystem];
@@ -556,7 +534,6 @@ async function runRegression(regression, index, temp) {
   }
 
   const worker = new Worker(scenario, index, root);
-  if (regression.slowLog) delayLog(worker, ecosystem.tools["rust-analyzer"], regression.slowLog);
   const started = Date.now();
   const result = { ecosystem: regression.ecosystem, regression: regression.name, answers: 0, false_clean: 0, missed_codes: 0, false_alarms: 0, complete: 0, working_not_complete: 0, examples: [] };
   const judge = (answer, channel = "check") => {

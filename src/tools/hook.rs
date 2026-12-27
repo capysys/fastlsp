@@ -1,11 +1,13 @@
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use tokio::time::timeout;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
-use crate::lsp::verdict::CheckStatus;
+use crate::lsp::verdict::{CheckStatus, Verdict};
 use crate::stats::{detect_client, record_for_client};
 use crate::tools::check::{describe_errors_elsewhere, execute_check, failed_check, short_reason};
 use crate::tools::{confine_to_current_workspace, format_path_display, ToolBackend};
@@ -13,14 +15,23 @@ use crate::tools::{confine_to_current_workspace, format_path_display, ToolBacken
 /// Executes the post-edit hook `fastlsp hook --file <path>` and returns the status of the check.
 ///
 /// Always prints a line starting with `[fastlsp]` that states whether the file was checked,
-/// followed by its errors. A hook that says nothing cannot be told from one that did not work.
-pub async fn execute_hook(file: &Path) -> Result<CheckStatus> {
+/// followed by its errors. A hook that says nothing cannot be told from one that did not work, so
+/// it also says so if there is no answer within `max_wait`.
+pub async fn execute_hook(file: &Path, max_wait: Duration) -> Result<CheckStatus> {
     let logger = FileLogger::new(default_log_dir());
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let summary = match execute_check(&backend, Some(file)).await {
-        Ok(summary) => summary,
-        Err(err) => {
+    let summary = match timeout(max_wait, execute_check(&backend, Some(file))).await {
+        Ok(Ok(summary)) => summary,
+        Err(_) => {
+            let seconds = max_wait.as_secs();
+            let mut summary = DiagnosticsSummary::default();
+            summary.set_verdict(Verdict::partial(format!(
+                "no answer within {seconds} s, run 'fastlsp check' on it later"
+            )));
+            summary
+        }
+        Ok(Err(err)) => {
             logger.warn(
                 "hook",
                 &format!("check failed for {}: {err}", file.display()),
@@ -72,7 +83,13 @@ pub fn format_hook_report(summary: &DiagnosticsSummary, file: &Path, cwd: Option
     let mut out = format!("[fastlsp] {}: {found}", summary.status.label());
     // Everything but `unavailable` covers the file, and nothing covers more than that.
     if summary.status != CheckStatus::Unavailable {
-        out.push_str(" (only this file)");
+        let scope = summary.scope.as_ref();
+        match scope.and_then(|scope| scope.package.as_ref()) {
+            Some(package) => out.push_str(&format!(
+                " (only this file, compiled with package {package})"
+            )),
+            None => out.push_str(" (only this file)"),
+        }
     }
     if let Some(reason) = short_reason(summary) {
         out.push_str(": ");
@@ -96,7 +113,7 @@ mod tests {
     use super::*;
     use crate::lsp::diagnostics::DiagnosticItem;
     use crate::lsp::encoding::{Position, Range};
-    use crate::lsp::verdict::Verdict;
+    use crate::lsp::verdict::{CheckScope, ScopeKind, Verdict};
 
     fn item(severity: DiagnosticSeverity, message: &str) -> DiagnosticItem {
         let position = |character| Position { line: 9, character };
@@ -147,6 +164,25 @@ mod tests {
         assert_eq!(
             report(Verdict::unavailable("no server"), Vec::new()),
             "[fastlsp] unavailable: src/lib.rs was not checked: no server\n"
+        );
+    }
+
+    #[test]
+    fn compiled_package_is_part_of_the_scope() {
+        let mut summary = DiagnosticsSummary {
+            scope: Some(CheckScope {
+                kind: ScopeKind::File,
+                path: "/repo/src/lib.rs".to_string(),
+                files_checked: 1,
+                files_total: 1,
+                package: Some("shop".to_string()),
+            }),
+            ..DiagnosticsSummary::default()
+        };
+        summary.set_verdict(Verdict::complete());
+        assert_eq!(
+            format_hook_report(&summary, Path::new("a.rs"), None),
+            "[fastlsp] complete: no errors in a.rs (only this file, compiled with package shop)\n"
         );
     }
 

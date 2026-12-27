@@ -56,7 +56,7 @@ No configuration file is needed.
 | Repeat TypeScript check, `colinhacks/zod` | 11.67 s (whole project) | **84.1 ms** (one file) | **138.8× faster** | 0.1.0, Linux |
 
 - **Check:** `pyright fastapi` checks the whole package, `fastlsp check fastapi/applications.py` checks the edited file through a warm daemon. The difference is 8.90 s. Measured again with 0.7.0, the medians are 8.88 s and 1.69 s. On hono the baseline is `tsc --noEmit -p tsconfig.build.json`.
-- **Rust:** an incremental `cargo check` is faster than fastlsp after an edit, 1.61 s against 2.38 s in this repository with 0.7.0. Since 0.7.2, `fastlsp check` waits for a compiler run on every call, also on an unchanged file. Use fastlsp there for references, types and outlines.
+- **Rust:** `fastlsp check` runs `cargo check --all-targets` for the package of the file, so it is never faster than Cargo. After an edit in this repository, Cargo took 3.64 s and fastlsp 3.83 s (development version after 0.7.2, Windows 11). What you get for it is a short answer that says what it covers.
 - **References:** `git grep -nw match -- src` against `fastlsp impact src/router.ts match --summary-only`, at commit `4e045df`. fastlsp returns 16 exact references across 12 files, with no `--line` needed.
 - **Repeat check:** `tsc --noEmit` against `fastlsp check` on an unchanged file through a warm daemon.
 - **MCP schema:** 1,475 characters for all four tools, about 369 tokens.
@@ -80,7 +80,7 @@ fastlsp works with any MCP client that supports stdio. Add it to the client's co
 }
 ```
 
-`fastlsp install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `fastlsp install --dry-run` previews automatic setup for supported clients, and `fastlsp install` applies it and keeps a `.fastlsp.bak` backup of each file it changes. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+`fastlsp install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `fastlsp install --dry-run` previews automatic setup for supported clients, and `fastlsp install` applies it and keeps a `.fastlsp.bak` backup of each file it changes, from which `--uninstall` restores the original. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 | Tool | Returns |
 | --- | --- |
@@ -102,7 +102,7 @@ fastlsp outline src/router.ts
 
 | Command | Purpose |
 | --- | --- |
-| `fastlsp doctor` | Show detected language servers and daemon health |
+| `fastlsp doctor` | Show which programs run and where they were found, and daemon health |
 | `fastlsp status` | Show the running daemon, its language servers and their memory use |
 | `fastlsp stop` | Stop the daemon |
 | `fastlsp hook --file <path>` | Post-edit check, states its status and lists errors |
@@ -135,14 +135,14 @@ There is no telemetry. Calls are recorded locally in JSON, and the dashboard bin
 | --- | --- |
 | TypeScript, JavaScript | `vtsls`, `typescript-language-server` |
 | Python | `basedpyright`, `pyright` |
-| Rust | `rust-analyzer` |
+| Rust | `rust-analyzer`, and `cargo` for `check` |
 | Go | `gopls` |
 
 fastlsp uses the servers on your `PATH`. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
 
 ## Trade-offs
 
-- **It needs an installed language server.** fastlsp has no parser or type checker of its own.
+- **It needs an installed language server**, or Cargo for `check` on Rust. fastlsp has no parser or type checker of its own.
 - **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`FASTLSP_MAX_SERVERS`), and idle ones exit after 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`).
 - **A file is not the project.** `check` on a file says nothing about the files that use it. Check a directory, or run the project's own checker and tests before you finish.
 - **It is read-only.** fastlsp reports and does not rewrite code.

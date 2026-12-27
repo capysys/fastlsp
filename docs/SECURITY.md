@@ -17,7 +17,7 @@ A workspace is the directory of the project and everything around it up to the r
 | Language servers inside a workspace are ignored until you trust it, and an error names the one that was not run. | `servers_of_the_workspace_are_not_run`, `servers_of_a_workspace_are_ignored_until_the_user_trusts_it` |
 | Nothing above the root of the git repository is ever considered part of the project, not even for a trusted one. Outside of git, that goes for everything above the project. | `servers_above_the_git_root_are_not_run`, `packages_find_tools_of_their_repository_but_not_beyond` |
 | Entries of `PATH` that lead into an untrusted workspace are skipped, and so are relative ones. | `path_entries_in_the_workspace_are_not_searched` |
-| The `cargo` that `check` calls to list the packages of a workspace is never one from an untrusted workspace. | `cargo_of_the_workspace_is_not_run` |
+| The `cargo` that `check` runs is never one from an untrusted workspace. | `cargo_of_the_workspace_is_not_run` |
 | A link in an untrusted workspace does not lead to a program elsewhere, and trust for a directory does not extend beyond it, neither with `..` nor through a link. | `links_of_the_workspace_do_not_lead_to_trusted_programs`, `trust_covers_whole_directories_of_the_workspace`, `trust_in_a_package_does_not_extend_to_its_repository` |
 | If you only trust a package of a repository, servers do not use the TypeScript version or the Python environment of the rest. | `trust_in_a_package_does_not_cover_the_compiler_of_its_repository`, `trust_in_a_package_does_not_cover_the_python_of_its_repository` |
 | `typescript-language-server` is told which TypeScript version to load, and not started if there is none but that of an untrusted workspace. | `typescript_language_server_never_searches_for_a_compiler_itself` |
@@ -46,7 +46,7 @@ The daemon and all language servers get a short list of variables that programs 
 
 | Claim | Proof |
 | --- | --- |
-| Tokens, keys, passwords and SSH variables reach neither the daemon nor a language server. | `daemon_does_not_inherit_secrets`, `servers_do_not_inherit_secrets` |
+| Tokens, keys, passwords and SSH variables reach neither the daemon, a language server nor a compiler. | `daemon_does_not_inherit_secrets`, `servers_do_not_inherit_secrets`, `compilers_do_not_inherit_secrets` |
 | A variable that fastlsp does not know is left out. So is a known one whose name contains `TOKEN`, `SECRET`, `PASSW`, `PASSPHRASE`, `CREDENTIAL`, `KEY`, `AUTH` or `SSH`, or whose value is a URL with a user name. | `only_known_variables_without_secrets_are_passed_on` |
 | For language servers, a variable whose value is a path or a list of paths loses the absolute ones in an untrusted workspace, unless it names a directory of your user or the system, such as `HOME` and `TEMP`. | `code_is_only_loaded_from_trusted_directories`, `single_directories_and_programs_have_to_be_trusted_too` |
 | `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPATH`, `NODE_PATH` and the library paths of Linux and macOS lose relative paths as well. | `code_is_only_loaded_from_trusted_directories` |
@@ -155,13 +155,14 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | Every request ends within its limit, 120 seconds by default (`FASTLSP_REQUEST_TIMEOUT_SECS`). | `requests_fail_within_their_limit`, `request_timeout_env_is_optional_and_clamped` |
 | A language server that hangs or stops reading is replaced. | `hung_servers_are_replaced`, `hung_servers_are_replaced_for_impatient_clients`, `servers_that_stop_reading_are_replaced`, `servers_that_stop_reading_are_replaced_for_impatient_clients` |
 | Work that nobody waits for anymore is cancelled in the language server. | `cancelled_calls_are_cancelled_in_the_language_server`, `requests_of_a_client_that_went_away_are_cancelled` |
+| A compiler run goes on for at most ten minutes when nobody waits for it anymore, and ends with the daemon. | `stopped_daemon_ends_the_compiler` |
 | If file changes are lost, the language server is replaced instead of answering for old files. Files in a directory that is moved away count as deleted. | `changes_are_never_lost_without_notice`, `files_in_directories_that_are_gone_are_deleted`, `deleted_files_do_not_hide_others_that_moved`, `files_in_new_directories_that_are_gone_again_are_deleted`, `files_that_are_gone_before_the_watcher_looks_are_deleted`, `directories_that_were_never_watched_are_unknown` |
 | A language server and its child processes end together. | `servers_end_with_their_helpers_but_without_each_other` |
 | On Windows and Linux, they end even if the daemon is killed. | `windows_servers_do_not_outlive_a_killed_daemon` (Windows), `linux_servers_do_not_outlive_a_killed_daemon` (Linux) |
 
 ## Not covered
 
-- **What a language server does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. fastlsp only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
+- **What a language server or compiler does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. fastlsp only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
 - **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, fastlsp does not start it, but a language server could.
 - **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
 - **Memory between two measurements.** It is measured every five seconds.

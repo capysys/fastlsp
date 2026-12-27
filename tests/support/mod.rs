@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, ExitCode, Output, Stdio};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fastlsp::daemon::logger::FileLogger;
@@ -233,6 +233,54 @@ impl Workspace {
         (workspace, bin)
     }
 
+    /// Rust package `demo` with the crate `base` beside it, for the real Cargo. While it is
+    /// compiled, `base` is already done. The test can hold that up with `hold` and make it fail
+    /// with `fail-build`, and finds a line in `compiler-runs` for each time.
+    pub fn cargo() -> Self {
+        let workspace = Self::empty("");
+        let package = |name: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        };
+        let base = "base = { path = \"base\" }\n";
+        let manifest = format!(
+            "{}[workspace]\n[dependencies]\n{base}[build-dependencies]\n{base}",
+            package("demo")
+        );
+        workspace.write("Cargo.toml", &manifest);
+        workspace.write("base/Cargo.toml", &package("base"));
+        workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    1\n}\n");
+        workspace.write("src/lib.rs", "");
+        let script = r#"
+            use std::{env, fs, io::Write, path::Path, thread, time::Duration};
+            fn append(file: &Path, text: &str) {
+                let file = fs::File::options().create(true).append(true).open(file);
+                file.unwrap().write_all(text.as_bytes()).unwrap();
+            }
+            fn main() {
+                // Does not exist, so that Cargo never skips this.
+                println!("cargo:rerun-if-changed=missing");
+                let state = Path::new(STATE);
+                let vars = env::vars_os().map(|(name, value)| format!("{}={}\n", name.to_string_lossy(), value.to_string_lossy()));
+                fs::write(state.join("environment"), vars.collect::<String>()).unwrap();
+                append(&state.join("compiler-runs"), "run\n");
+                while state.join("hold").exists() {
+                    append(&state.join("heartbeat"), "x");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(!state.join("fail-build").exists(), "the test wants it to fail");
+            }
+        "#;
+        let state = fake_server::state_dir(workspace.root());
+        let state = format!("{:?}", display_path(&state).to_string());
+        workspace.write("build.rs", &script.replace("STATE", &state));
+        workspace
+    }
+
+    /// How often `demo` was compiled.
+    pub fn compiler_runs(&self) -> usize {
+        self.state("compiler-runs").lines().count()
+    }
+
     fn empty(behavior: &str) -> Self {
         let dir = TempDir::new().expect("create workspace");
         let root = dir.path().join("workspace");
@@ -276,6 +324,7 @@ impl Workspace {
 
     pub fn write(&self, name: &str, content: &str) -> PathBuf {
         let path = self.root().join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
         fs::write(&path, content).expect("write workspace file");
         path
     }
@@ -304,7 +353,8 @@ impl Workspace {
             .count()
     }
 
-    /// Returns true while the helper process of a `starts-helper` server is running.
+    /// Returns true while the helper process of a `starts-helper` server or a compiler that is held
+    /// up is running.
     pub fn helper_is_running(&self) -> bool {
         let beats = self.state("heartbeat").len();
         std::thread::sleep(Duration::from_millis(500));
@@ -500,6 +550,12 @@ impl Cli {
         }
         for dir in ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"] {
             cmd.env_remove(dir);
+        }
+        // The toolchains are in the home directory of the user.
+        for (name, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            if let (None, Some(home)) = (std::env::var_os(name), std::env::var_os("HOME")) {
+                cmd.env(name, Path::new(&home).join(dir));
+            }
         }
         cmd
     }
@@ -841,17 +897,12 @@ pub mod fake_server {
                             | "refreshes-in-flight"
                             | "rechecks"
                             | "analyzes-text"
-                            | "compiles"
                             | "rejects-at-shutdown"
                     );
-                    let name = match self.behavior.as_str() {
-                        "compiles" => "rust-analyzer",
-                        _ => "fake-server",
-                    };
                     respond(
                         id,
                         json!({
-                            "serverInfo": { "name": name },
+                            "serverInfo": { "name": "fake-server" },
                             "capabilities": {
                                 "textDocumentSync": 1,
                                 "executeCommandProvider": (self.behavior == "reads-once")
@@ -874,26 +925,12 @@ pub mod fake_server {
                         { "section": "unknown" }
                     ]}
                 })),
-                "initialized" if self.behavior == "compiles" => {
-                    let broken = self.state.join("broken-project").exists();
-                    let status = if broken {
-                        json!({
-                            "health": "error",
-                            "quiescent": true,
-                            "message": "failed to load manifest"
-                        })
-                    } else {
-                        json!({ "health": "ok", "quiescent": true })
-                    };
-                    notify("experimental/serverStatus", status);
-                }
                 // Leaves whatever comes next in the pipe.
                 "initialized" if self.behavior == "stops-reading" && self.instance == 1 => {
                     hang();
                 }
                 "initialized" if self.behavior == "reads-late" => self.await_signal("go-on"),
                 "initialized" => self.start_loading(),
-                "rust-analyzer/runFlycheck" => self.run_compiler(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
                     self.report(uri, version);
                 }
@@ -962,13 +999,6 @@ pub mod fake_server {
                         .map(|(_, message)| diagnostic(&message))
                         .collect();
                     respond(id, json!({ "kind": "full", "items": items }));
-                }
-                // The own analysis knows nothing of what only the compiler finds.
-                "textDocument/diagnostic" if self.behavior == "compiles" => {
-                    let mut hint = diagnostic("code is inactive due to #[cfg] directives");
-                    hint["severity"] = json!(4);
-                    hint["code"] = json!("inactive-code");
-                    respond(id, json!({ "kind": "full", "items": [hint] }));
                 }
                 "textDocument/diagnostic" if self.behavior == "rejects-at-shutdown" => {
                     let text = format!("pulled from server {}", self.instance);
@@ -1042,12 +1072,6 @@ pub mod fake_server {
                     self.await_signal("finish-symbols");
                     respond(id, json!([]));
                 }
-                "$/fastlsp/barrier" if self.behavior == "compiles" => {
-                    let request =
-                        format!("Request {{ id: RequestId(I32({id})), method: {method:?}");
-                    write_log(&self.state, format!("ERROR unknown request: {request}"));
-                    respond(id, Value::Null);
-                }
                 _ if !id.is_null() => respond(id, Value::Null),
                 _ => {}
             }
@@ -1102,54 +1126,6 @@ pub mod fake_server {
                 .collect();
             found.sort();
             found
-        }
-
-        /// Reads the files like a compiler started now would, and reports a while later. The
-        /// test can keep it from finishing with `hold-compiler`.
-        ///
-        /// What the compiler says about files with the word `unlocated` is only in the log. This
-        /// arrives long after the end of the run with `late-log`, and never with `no-log`. With
-        /// `silent-run`, it starts with a run that is not announced.
-        fn run_compiler(&self) {
-            let root = self.state.ancestors().nth(2).expect("workspace root");
-            let root = fastlsp::lsp::uri::path_to_uri(root).expect("workspace URI");
-            let errors = self.errors();
-            let held = self.state.join("hold-compiler").exists();
-            let started = "did restart flycheck origin=Cargo".to_string();
-            let finished = "flycheck finished flycheck_id=0".to_string();
-            let mut log = Vec::new();
-            if fs::remove_file(self.state.join("silent-run")).is_ok() {
-                log.extend([started.clone(), finished.clone()]);
-            }
-            log.push(started);
-            log.extend(self.files_with("unlocated").iter().map(|name| {
-                format!("diagnostic received flycheck_id=0 {name} is unlocated package_id=\"demo\"")
-            }));
-            log.push(finished);
-            let state = self.state.clone();
-            compiler_progress("begin");
-            std::thread::spawn(move || {
-                std::thread::sleep(PUSH_DELAY);
-                if held {
-                    return;
-                }
-                for name in ["lib.rs", "caller.rs"] {
-                    let found: Vec<Value> = errors
-                        .iter()
-                        .filter(|(file, _)| file == name)
-                        .map(|(_, message)| diagnostic(message))
-                        .collect();
-                    let uri = format!("{}/{name}", root.trim_end_matches('/'));
-                    notify(
-                        "textDocument/publishDiagnostics",
-                        json!({ "uri": uri, "diagnostics": found }),
-                    );
-                }
-                for line in &log {
-                    write_log(&state, format!("DEBUG {line}"));
-                }
-                compiler_progress("end");
-            });
         }
 
         /// Whether the server knows only part of the project until it has loaded it.
@@ -1224,8 +1200,7 @@ pub mod fake_server {
         fn report(&self, uri: &str, version: Option<i64>) {
             let (folder, name) = uri.rsplit_once('/').expect("document URI");
             match self.behavior.as_str() {
-                "indexing" | "refreshes" | "refreshes-in-flight" | "analyzes-text" | "compiles" => {
-                }
+                "indexing" | "refreshes" | "refreshes-in-flight" | "analyzes-text" => {}
                 // Like a server that has not got to the file yet.
                 "loads" => {}
                 "rejects-at-shutdown" => {}
@@ -1294,38 +1269,6 @@ pub mod fake_server {
         notify(
             "$/progress",
             json!({ "token": "index", "value": { "kind": kind, "title": "Indexing" } }),
-        );
-    }
-
-    /// Logs like `rust-analyzer`, always in this order. Every line is late with `late-log`, and
-    /// none appears with `no-log`.
-    fn write_log(state: &Path, line: String) {
-        static LINES: OnceLock<mpsc::Sender<(Instant, String)>> = OnceLock::new();
-        if state.join("no-log").exists() {
-            return;
-        }
-        let lines = LINES.get_or_init(|| {
-            let (lines, queue) = mpsc::channel::<(Instant, String)>();
-            std::thread::spawn(move || {
-                for (due, line) in queue {
-                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    eprintln!("{line}");
-                }
-            });
-            lines
-        });
-        let late = state.join("late-log").exists();
-        let delay = if late { 3 * PUSH_DELAY } else { Duration::ZERO };
-        lines.send((Instant::now() + delay, line)).expect("log");
-    }
-
-    fn compiler_progress(kind: &str) {
-        notify(
-            "$/progress",
-            json!({
-                "token": "rust-analyzer/flycheck/0",
-                "value": { "kind": kind, "title": "cargo check" }
-            }),
         );
     }
 

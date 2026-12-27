@@ -1,3 +1,4 @@
+pub(crate) mod cargo;
 pub mod client;
 pub mod files;
 pub(crate) mod listing;

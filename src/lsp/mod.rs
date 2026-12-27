@@ -1,5 +1,4 @@
 pub mod client;
-pub mod compiler;
 pub mod diagnostics;
 pub mod encoding;
 pub mod fuzzy;

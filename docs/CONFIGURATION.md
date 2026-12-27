@@ -33,7 +33,7 @@ You can also print the JSON snippet with `fastlsp install --print-config json`. 
 
 ### Automatic setup
 
-For supported local config layouts, `fastlsp install` edits the client's configuration file in place, preserves all unrelated keys and comments, and saves a backup next to it as `<file>.fastlsp.bak`.
+For supported local config layouts, `fastlsp install` edits the client's configuration file in place and preserves all unrelated keys, their order and comments. Before each change, it saves a backup next to the file as `<file>.fastlsp.bak`, or `.fastlsp.bak.1` and so on, because existing backups are never overwritten.
 
 ```bash
 # Show the planned changes without writing anything
@@ -53,6 +53,8 @@ fastlsp install --client claude --uninstall --with-rules
 | `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
 | `all` | All of the above | All of the above |
 
+`--uninstall` brings back the original bytes from the latest backup if nothing else in the file has changed since. Otherwise it only removes what fastlsp has added and keeps your changes, after another backup. A file is only deleted if `install` has created it, which it records in `<file>.fastlsp.created`, and if it still has the same content.
+
 `--with-rules` adds a short block, between `<!-- fastlsp:start -->` and `<!-- fastlsp:end -->`, that tells the agent when to use each tool.
 
 ## Post-edit hook
@@ -64,14 +66,16 @@ fastlsp hook --file src/lib.rs
 The hook always prints one line with its status, followed by the errors of the file:
 
 ```text
-[fastlsp] complete: no errors in src/lib.rs (only this file)
-[fastlsp] complete: 1 error in src/lib.rs (only this file)
+[fastlsp] complete: no errors in src/lib.rs (only this file, compiled with package shop)
+[fastlsp] complete: 1 error in src/lib.rs (only this file, compiled with package shop)
   L6:5 expected String, found u32
-[fastlsp] partial: no verdict on src/lib.rs (only this file): rust-analyzer is still loading the project
+[fastlsp] partial: no verdict on src/app.ts (only this file): no answer within 40 s, run 'fastlsp check' on it later
 [fastlsp] unavailable: notes.txt was not checked: unsupported language for path: notes.txt
 ```
 
 It exits with 0 for `complete`, even if there are errors, with 3 for `partial` and `stale`, and with 1 for `unavailable`. That includes files in unsupported languages, so limit the hook to source files if your client treats code 1 as a failure. Up to 0.7.1, the hook printed nothing and exited with 0 in all of these cases except errors.
+
+After 40 seconds without an answer, the hook says that there is no verdict and exits with 3. `--max-wait <SECONDS>` (1 to 600) changes that, for example if your client gives up earlier.
 
 ## Language servers
 
@@ -79,7 +83,7 @@ It exits with 0 for `complete`, even if there are errors, with 3 for `partial` a
 | --- | --- | --- |
 | TypeScript, JavaScript | `vtsls`, `typescript-language-server` | `tsconfig.json`, `jsconfig.json`, `package.json` |
 | Python | `basedpyright`, `pyright` | `pyproject.toml`, `pyrightconfig.json` |
-| Rust | `rust-analyzer` | `Cargo.toml` |
+| Rust | `rust-analyzer`, and `cargo` for `check` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
 
 fastlsp looks for a server in this order:
@@ -88,7 +92,7 @@ fastlsp looks for a server in this order:
 2. The `PATH` of the CLI command or MCP server that sends the request.
 3. The `PATH` the daemon was started with.
 
-A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where, and which servers of an untrusted project it leaves alone.
+A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows which program runs for each language in the current directory and where it was found, and which servers of an untrusted project are left alone. It also names the `fastlsp` on your `PATH` and the binary of the running daemon if they are not the one you called.
 
 Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
 
@@ -181,9 +185,9 @@ fastlsp stop             # or: fastlsp daemon --stop
 
 `fastlsp status` lists the warm language servers with the memory they use, including their child processes.
 
-`fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, it waits for a run of `cargo check` that began after the call, up to the limit for loading a project.
+`fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, the daemon runs `cargo check --all-targets` for the package of the file, up to the limit for loading a project, and no language server is needed. The scope names the package, such as `file src/lib.rs only, compiled with package shop`: packages that use it are not checked. If the run takes longer, the result is `partial`, and the run goes on so that the next call is faster.
 
-For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
+For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace, and the result is only `complete` if each of them belongs to a crate that compiled or has an error itself. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
 
 ### Status of a check
 
@@ -199,10 +203,10 @@ Every result of `check` ends with its status and scope, such as `[status: partia
 Other reasons for `partial`:
 
 - The configuration is broken, for example `tsconfig.json` extends a file that does not exist. The language servers fall back to defaults that hide errors.
-- A Rust file has no errors, but other files of the workspace do. The compiler may have stopped before it got to the file.
-- The file is not part of any crate.
+- A Rust file has no errors, but other files of its package or a dependency do. The compiler may have stopped before it got to the file.
+- No crate of the package contains a Rust file, or a `cfg` leaves it out on this platform.
 - The project has a TypeScript version or a Python environment of its own that was not used, because it is not a [trusted workspace](#trusted-workspaces).
-- The log of `rust-analyzer` does not tell whether the compiler reported errors without a location.
+- The Rust compiler crashes or reports an error without a location, or a build script fails, even if there are other errors.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 
 ### Loading a project

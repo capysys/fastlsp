@@ -1,28 +1,13 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 use crate::error::{FastLspError, Result};
-use crate::install::{backup_path, ClientTarget, PrintConfigFormat};
+use crate::install::files::{apply_edit, FileEdit};
+use crate::install::{ClientTarget, PrintConfigFormat};
 
-/// Result status of a single client config modification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigAction {
-    Created,
-    Updated,
-    Removed,
-    Unchanged,
-}
-
-/// Detailed outcome of a client config update, including an optional unified diff preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigUpdate {
-    pub action: ConfigAction,
-    pub backup: Option<PathBuf>,
-    pub diff: Option<String>,
-}
+pub use crate::install::files::{ConfigAction, ConfigUpdate};
 
 /// Renders a ready-to-paste MCP server snippet in JSON or TOML format.
 pub fn render_config_snippet(format: PrintConfigFormat) -> String {
@@ -42,95 +27,24 @@ pub fn render_config_snippet(format: PrintConfigFormat) -> String {
     }
 }
 
-/// Applies install or uninstall to a client's config file, creating `<file>.fastlsp.bak`
-/// before modifying any existing file (unless `dry_run` is true).
+/// Adds `fastlsp` to a client's config file, or removes it. See [`apply_edit`].
 pub fn apply_client_config(
     client: ClientTarget,
     path: &Path,
     uninstall: bool,
     dry_run: bool,
 ) -> Result<ConfigUpdate> {
-    let existed = path.is_file();
-    let original = if existed {
-        fs::read_to_string(path)?
-    } else {
-        if uninstall {
-            return Ok(ConfigUpdate {
-                action: ConfigAction::Unchanged,
-                backup: None,
-                diff: None,
-            });
-        }
-        String::new()
+    let edit = match client {
+        ClientTarget::Codex => FileEdit {
+            add: upsert_codex_toml,
+            remove: remove_codex_toml,
+        },
+        ClientTarget::Claude | ClientTarget::Antigravity => FileEdit {
+            add: upsert_mcp_servers_json,
+            remove: remove_mcp_servers_json,
+        },
     };
-
-    let (updated, changed) = match client {
-        ClientTarget::Codex => {
-            if uninstall {
-                remove_codex_toml(&original)?
-            } else {
-                upsert_codex_toml(&original)?
-            }
-        }
-        ClientTarget::Claude | ClientTarget::Antigravity => {
-            if uninstall {
-                remove_mcp_servers_json(&original)?
-            } else {
-                upsert_mcp_servers_json(&original)?
-            }
-        }
-    };
-
-    if !changed {
-        return Ok(ConfigUpdate {
-            action: ConfigAction::Unchanged,
-            backup: None,
-            diff: None,
-        });
-    }
-
-    let action = if uninstall {
-        ConfigAction::Removed
-    } else if existed {
-        ConfigAction::Updated
-    } else {
-        ConfigAction::Created
-    };
-
-    let planned_backup = if existed {
-        Some(backup_path(path))
-    } else {
-        None
-    };
-
-    let diff = Some(crate::install::render_unified_diff(
-        path, existed, &original, &updated,
-    ));
-
-    if dry_run {
-        return Ok(ConfigUpdate {
-            action,
-            backup: planned_backup,
-            diff,
-        });
-    }
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    if let Some(ref bak) = planned_backup {
-        fs::copy(path, bak)?;
-    }
-
-    fs::write(path, updated)?;
-    Ok(ConfigUpdate {
-        action,
-        backup: planned_backup,
-        diff,
-    })
+    apply_edit(path, &edit, uninstall, dry_run)
 }
 
 /// Losslessly inserts or updates `[mcp_servers.fastlsp]` in a TOML document using
@@ -258,7 +172,7 @@ pub fn remove_mcp_servers_json(raw: &str) -> Result<(String, bool)> {
         return Ok((raw.to_string(), false));
     };
 
-    if servers_obj.remove("fastlsp").is_none() {
+    if servers_obj.shift_remove("fastlsp").is_none() {
         return Ok((raw.to_string(), false));
     }
 
@@ -306,7 +220,8 @@ timeout = 30
       "command": "other-mcp",
       "args": []
     }
-  }
+  },
+  "autoUpdates": false
 }
 "#;
         let (installed, changed) = upsert_mcp_servers_json(original).unwrap();
@@ -323,5 +238,6 @@ timeout = 30
         assert_eq!(parsed_after["theme"], "dark");
         assert_eq!(parsed_after["mcpServers"]["other"]["command"], "other-mcp");
         assert!(parsed_after["mcpServers"].get("fastlsp").is_none());
+        assert_eq!(removed, original);
     }
 }

@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -12,8 +12,8 @@ use crate::daemon::client::{
 };
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
-    default_global_config_path, detect_installed_servers, load_user_config, GlobalConfig,
-    ServerDetection,
+    default_global_config_path, detect_installed_servers, load_user_config, resolve_in_path,
+    tools_in_use, GlobalConfig, ServerDetection, ToolInUse,
 };
 use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
 use crate::error::Result;
@@ -219,6 +219,15 @@ pub struct HookArgs {
     /// Path to the edited source file to check.
     #[arg(long)]
     pub file: PathBuf,
+
+    /// Seconds after which the hook says that there is no verdict yet, instead of waiting on.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 40,
+        value_parser = clap::value_parser!(u64).range(1..=600)
+    )]
+    pub max_wait: u64,
 }
 
 #[derive(Debug, Args)]
@@ -309,6 +318,10 @@ pub struct InstallArgs {
 #[derive(Debug, Serialize)]
 struct DoctorReport {
     binary_version: &'static str,
+    /// The program that was started.
+    binary_path: Option<String>,
+    /// The one that clients start by its name.
+    binary_on_path: Option<String>,
     protocol_version: u32,
     platform: &'static str,
     arch: &'static str,
@@ -320,6 +333,8 @@ struct DoctorReport {
     daemon_running: bool,
     daemon_status: Option<Value>,
     servers: Vec<ServerDetection>,
+    /// What runs for files in `cwd`.
+    in_use: Vec<ToolInUse>,
 }
 
 /// Executes the parsed CLI subcommand.
@@ -346,7 +361,11 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Status(args) => handle_status(args.json).await,
         Commands::Stop(args) => handle_stop(args.json).await,
         Commands::Doctor(args) => handle_doctor(args).await,
-        Commands::Hook(args) => return execute_hook(&args.file).await.map(CheckStatus::exit_code),
+        Commands::Hook(args) => {
+            let max_wait = Duration::from_secs(args.max_wait);
+            let status = execute_hook(&args.file, max_wait).await?;
+            return Ok(status.exit_code());
+        }
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
@@ -476,11 +495,16 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         GlobalConfig::default()
     });
     let servers = detect_installed_servers(Some(&cwd), &global);
+    let in_use = tools_in_use(&cwd, &global);
+    let binary = std::env::current_exe().ok();
+    let on_path = resolve_in_path("fastlsp");
     let daemon_status = query_daemon_status_if_running().await;
     let wsl2_mnt_warning = detect_wsl2_mnt_pitfall(&cwd);
 
     let report = DoctorReport {
         binary_version: crate::BINARY_VERSION,
+        binary_path: binary.as_deref().map(display_path),
+        binary_on_path: on_path.as_deref().map(display_path),
         protocol_version: crate::PROTOCOL_VERSION,
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -495,6 +519,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         daemon_running: daemon_status.is_some(),
         daemon_status,
         servers,
+        in_use,
     };
 
     if args.json {
@@ -506,17 +531,21 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         "fastlsp doctor v{} (protocol v{})",
         report.binary_version, report.protocol_version
     );
+    println!(
+        "This binary:    {}",
+        report.binary_path.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "On PATH:        {}",
+        describe_on_path(binary.as_deref(), on_path.as_deref())
+    );
     println!("Platform:       {}/{}", report.platform, report.arch);
     println!("IPC endpoint:   {}", report.ipc_endpoint);
     println!("Log directory:  {}", report.log_dir);
     println!("Global config:  {}", report.global_config_path);
     println!(
         "Daemon status:  {}",
-        if report.daemon_running {
-            "running"
-        } else {
-            "stopped"
-        }
+        describe_daemon(report.daemon_status.as_ref(), binary.as_deref())
     );
 
     if let Some(warning) = &report.wsl2_mnt_warning {
@@ -554,6 +583,29 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         }
     }
 
+    println!("\nRuns for files in {}:", display_path(&cwd));
+    for tool in &report.in_use {
+        let what = match (&tool.path, tool.source, &tool.problem) {
+            (Some(path), Some(source), _) => {
+                format!(
+                    "{} -> {} [{}]",
+                    tool.name,
+                    display_path(path),
+                    source.label()
+                )
+            }
+            (_, _, problem) => {
+                format!("{}: {}", tool.name, problem.as_deref().unwrap_or("unknown"))
+            }
+        };
+        let purpose = if tool.name == "cargo" {
+            ", for check"
+        } else {
+            ""
+        };
+        println!("  {:<10} {what}{purpose}", tool.language);
+    }
+
     if let Some(latest) = passive_latest_version().await {
         if is_newer(&latest, crate::BINARY_VERSION) {
             println!("\nUpdate available: v{latest} (run 'fastlsp update')");
@@ -561,6 +613,43 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Tells whether clients that start `fastlsp` by its name get `this` binary.
+fn describe_on_path(this: Option<&Path>, on_path: Option<&Path>) -> String {
+    match on_path {
+        None => "none, so clients need the full path as their command".to_string(),
+        Some(found) if this.is_some_and(|this| is_same_file(this, found)) => {
+            "this binary".to_string()
+        }
+        Some(found) => format!(
+            "{} (another binary, which clients start by the name 'fastlsp')",
+            display_path(found)
+        ),
+    }
+}
+
+/// Describes the running daemon, which may be another binary than `this`.
+fn describe_daemon(status: Option<&Value>, this: Option<&Path>) -> String {
+    let Some(status) = status else {
+        return "stopped".to_string();
+    };
+    let text = |name: &str| status.get(name).and_then(Value::as_str);
+    let version = text("binary_version").unwrap_or("?");
+    // Versions before 0.8.0 do not tell.
+    let Some(path) = text("binary_path") else {
+        return format!("running, v{version}");
+    };
+    let is_this = this.is_some_and(|this| is_same_file(this, Path::new(path)));
+    if is_this {
+        format!("running, v{version}, this binary")
+    } else {
+        format!("running, v{version}, {path} (another binary, until 'fastlsp stop' ends it)")
+    }
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 async fn handle_check(args: CheckArgs) -> Result<ExitCode> {

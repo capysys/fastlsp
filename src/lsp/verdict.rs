@@ -92,6 +92,10 @@ pub struct CheckScope {
     pub files_checked: usize,
     /// Source files that belong to the scope.
     pub files_total: usize,
+    /// Cargo package that was compiled to check a file: all of its targets with the default
+    /// features, but no other package that uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
 }
 
 #[cfg(test)]
