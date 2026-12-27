@@ -15,6 +15,18 @@ Ideas that came up while fixing false cleans for 0.7.2 and were left out on purp
 - **Cargo workspaces with members outside of the workspace directory.** Files there count as external, and only a limited number of external files is kept.
 - **A short socket path by itself.** Where `$XDG_RUNTIME_DIR` or the home directory is too long for a Unix socket, a directory below `/tmp` would do, if both sides check that it belongs to the user.
 
+Left out while making the shared daemon solid for 0.8.0:
+
+- **A memory limit enforced by the operating system.** Job objects on Windows and control groups on Linux could hold servers below a limit between two measurements. macOS has nothing like it.
+- **Results of the compiler before it is stopped for its memory.** A request that fails because of the memory limit could return what is known so far as `partial`.
+- **A wait for the file watcher in `impact` and `context`.** `check` waits 20 ms for reports of edits made just before the call. On a busy Windows machine, `impact` was told too late of an edit made right before the call in 18 of 876 runs with 20 edits each. macOS may take longer to report changes.
+- **Fairness between clients.** Each connection is limited to 32 requests at a time, but nothing keeps one client from occupying a language server that others need.
+- **Newer versions of `notify`.** A release that reports lost changes on Windows could replace `DirectoryWatcher`, once the minimum Rust version allows for it.
+- **A firm limit for remembered toolchains.** `DaemonState::toolchains` only forgets entries that are older than a minute, so many different clients within a minute make it grow for a while.
+- **Errors in nested worktrees as `errors_elsewhere`.** `DiagnosticsStore::errors_outside` does not leave them out. This only matters if `rust-analyzer` reports on files of such a worktree.
+- **`tsserver` that hangs behind a TypeScript server.** `vtsls` passes requests on to it and may still answer others itself, so that it does not count as hung.
+- **Progress for long calls.** MCP clients could be told that a server is still loading instead of waiting without a sign of life.
+
 Left out while closing security holes for 0.8.0:
 
 - **Packages of an untrusted Python environment.** Pyright could read them through `extraPaths` without starting the interpreter, so that fewer checks are `partial`.

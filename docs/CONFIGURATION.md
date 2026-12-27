@@ -90,7 +90,7 @@ fastlsp looks for a server in this order:
 
 A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where, and which servers of an untrusted project it leaves alone.
 
-Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
 
 ### Global configuration
 
@@ -128,7 +128,9 @@ If the only server is one of the project, the error names it.
 
 Language servers get the variables they are known to need, such as `PATH`, `HOME`, proxies without a password, and those of Cargo, Go, Node.js, Python and C compilers. Everything else is left out, above all names that contain `TOKEN`, `SECRET`, `PASSW`, `KEY`, `AUTH` or `SSH`. Paths in a workspace that is not trusted are removed from most of the others. If a build script or a private registry needs one of them, list its name in `pass_env`. `src/environment.rs` has the whole list.
 
-The daemon keeps the variables it was started with. To change one, run `fastlsp stop`, and the next call starts a new daemon.
+Variables about toolchains, such as `VIRTUAL_ENV`, `PYTHONPATH`, `RUSTFLAGS` and `GOOS`, and those in `pass_env` come from the process that calls fastlsp. If they differ between two shells, or if their `PATH` leads to another `python`, `node`, `cargo` or language server, each gets a language server of its own for the same project.
+
+All others, such as `HOME`, proxies and `FASTLSP_*`, are those the daemon was started with. To change one, run `fastlsp stop`, and the next call starts a new daemon.
 
 ### Repository configuration
 
@@ -235,11 +237,16 @@ These limits apply:
 | Reference lines per `impact` call | 500 |
 | Symbols listed by `outline` | 200, innermost are omitted first |
 | Idle shutdown | 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`) |
-| Memory per language server | 2 GiB including its child processes, then the server is stopped |
+| Memory per language server | 2 GiB including its child processes, then the server is stopped once it is unused |
+| Memory of all language servers | Three quarters of the physical memory (`FASTLSP_MAX_MEMORY_MB`, at least 256) |
+| Time per request | 120 seconds (`FASTLSP_REQUEST_TIMEOUT_SECS`, 1 to 3600) |
+| Silence of a language server | 5 seconds if everyone who waited for it has given up, otherwise half of the time per request, then it counts as hung and is replaced |
 
-Each package of a monorepo takes one language server per language. If you work on more than six at a time, set `FASTLSP_MAX_SERVERS` (1 to 64) in the environment of the process that starts the daemon, for example the MCP client, and run `fastlsp stop` once. The memory limit applies to each server, so more servers can use more memory in total.
+Each package of a monorepo takes one language server per language. If you work on more than six at a time, set `FASTLSP_MAX_SERVERS` (1 to 64) in the environment of the process that starts the daemon, for example the MCP client, and run `fastlsp stop` once.
 
-A server is never stopped by these limits while it works on a request.
+If all language servers together exceed their memory limit, unused ones are stopped first, starting with the least recently used. If that is not enough, the largest one in use is stopped as well. Its requests fail with an error that names the limit. No other limit stops a server while it works on a request, unless it is hung.
+
+A request that takes too long fails with an error that contains `timed out`. If the language server is the reason, it is replaced once it has been silent for five seconds. If the new one hangs as well, it gets half of the time per request, because it may just be slow. `FASTLSP_REQUEST_TIMEOUT_SECS` applies to the process that has it in its environment. The daemon uses the value it was started with for others, and to tell when a server is hung. If you raise `FASTLSP_INDEXING_TIMEOUT_SECS` above 30 seconds, requests by default get 90 seconds more than that.
 
 ## Updates
 

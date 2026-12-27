@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,7 +15,7 @@ use crate::daemon::root::{
     leads_off_disk, metadata_on_disk, Language,
 };
 use crate::daemon::trust::{WithheldTools, WorkspaceTrust, VENV_DIRS};
-use crate::environment;
+use crate::environment::{self, ClientEnv};
 use crate::error::{FastLspError, Result};
 use crate::lsp::uri::strip_windows_verbatim_prefix;
 
@@ -555,12 +556,20 @@ impl ResolutionSource {
 #[derive(Debug, Clone, Default)]
 pub struct SearchPath {
     dirs: Vec<(PathBuf, ResolutionSource)>,
+    /// Variables of the client, if it sent any.
+    client_env: Option<ClientEnv>,
 }
 
 impl SearchPath {
     /// Uses `client_path`, if any, followed by the `PATH` of this process.
     pub fn from_env(client_path: Option<&str>) -> Self {
         Self::new(client_path, env::var_os("PATH").as_deref())
+    }
+
+    /// Starts servers with the variables of the client.
+    #[must_use]
+    pub fn with_env(self, client_env: Option<ClientEnv>) -> Self {
+        Self { client_env, ..self }
     }
 
     fn new(client_path: Option<&str>, own_path: Option<&OsStr>) -> Self {
@@ -586,7 +595,10 @@ impl SearchPath {
         );
         let mut seen = HashSet::new();
         dirs.retain(|(dir, _)| seen.insert(dir.clone()));
-        Self { dirs }
+        Self {
+            dirs,
+            client_env: None,
+        }
     }
 }
 
@@ -629,6 +641,7 @@ fn tool_dirs<'a>(
 struct ToolSearch<'a> {
     trust: WorkspaceTrust,
     global: &'a GlobalConfig,
+    client_env: Option<&'a ClientEnv>,
     /// Directories of the workspace that the user trusts, best first.
     workspace: Vec<(PathBuf, ResolutionSource)>,
     /// Directories in `PATH` that are not part of a workspace the user does not trust.
@@ -642,7 +655,7 @@ impl<'a> ToolSearch<'a> {
         language: Language,
         workspace_root: &Path,
         global: &'a GlobalConfig,
-        search: &SearchPath,
+        search: &'a SearchPath,
     ) -> Self {
         let trust = WorkspaceTrust::new(workspace_root, global);
         let (trusted, untrusted): (Vec<&PathBuf>, Vec<&PathBuf>) =
@@ -659,6 +672,7 @@ impl<'a> ToolSearch<'a> {
         Self {
             trust,
             global,
+            client_env: search.client_env.as_ref(),
             workspace,
             elsewhere,
             ignored,
@@ -729,7 +743,9 @@ impl<'a> ToolSearch<'a> {
 
     /// Returns the environment for a server, without `PATH`.
     fn environment(&self) -> Vec<(OsString, OsString)> {
-        let mut vars = environment::for_child(&self.global.pass_env, |dir| self.trust.allows(dir));
+        let mut vars = environment::for_child(self.client_env, &self.global.pass_env, |dir| {
+            self.trust.allows(dir)
+        });
         vars.retain(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
         vars
     }
@@ -829,6 +845,59 @@ pub fn resolve_server(
     })
 }
 
+/// Identifies the servers and tools outside of the workspace that `search` leads to, and the
+/// variables they get. Clients with the same id can share a server.
+///
+/// Comparing `PATH` itself would give nearly every client a server of its own, because editors and
+/// shells add directories that make no difference.
+pub fn toolchain_id(
+    language: Language,
+    workspace_root: &Path,
+    global: &GlobalConfig,
+    search: &SearchPath,
+) -> u64 {
+    let tools = ToolSearch::new(language, workspace_root, global, search);
+    // Servers run these to learn about installed packages, build scripts and the like.
+    let programs: &[&str] = match language {
+        Language::Python => &["python", "python3", "node"],
+        Language::TypeScript | Language::JavaScript => &["node"],
+        Language::Rust => &["cargo", "rustc"],
+        Language::Go => &["go"],
+    };
+    let servers = presets_for_language(language)
+        .into_iter()
+        .map(|preset| preset.binary_name);
+    let mut hasher = DefaultHasher::new();
+    for name in servers.chain(programs.iter().copied()) {
+        let found = tools
+            .elsewhere
+            .iter()
+            .filter_map(|(dir, _)| find_executable_in_dir(dir, name))
+            .filter(|exe| tools.trust.allows(exe));
+        // Any of these may be the first one that runs, which takes long to find out.
+        let candidates = if name == "rust-analyzer" {
+            usize::MAX
+        } else {
+            1
+        };
+        for exe in found.take(candidates) {
+            // Version managers create a link to the same directory for every shell. The program
+            // itself may be a link that says more than its target, as in virtual environments.
+            let dir = exe.parent().map(canonicalize_best_effort);
+            (dir, exe.file_name()).hash(&mut hasher);
+        }
+        name.hash(&mut hasher);
+    }
+    // A client that says nothing about its variables gets those of the daemon.
+    search.client_env.is_some().hash(&mut hasher);
+    if let Some(client_env) = &search.client_env {
+        for entry in environment::relevant_to_servers(client_env) {
+            entry.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// Prepares to run a tool for `language` that is not a language server, such as `cargo`, for the
 /// project in `dir`. The same rules apply to it as to servers.
 pub fn tool_command(
@@ -837,7 +906,8 @@ pub fn tool_command(
     dir: &Path,
     global: &GlobalConfig,
 ) -> Option<Command> {
-    let tools = ToolSearch::new(language, dir, global, &SearchPath::from_env(None));
+    let search = SearchPath::from_env(None);
+    let tools = ToolSearch::new(language, dir, global, &search);
     let exe = tools
         .workspace
         .iter()
@@ -855,7 +925,7 @@ pub fn tool_command(
 /// and runnable rather than an unpopulated `rustup` proxy shim (which may live
 /// in `~/.cargo/bin`, Homebrew's `opt/rustup/bin`, or a custom `CARGO_HOME`).
 pub fn is_runnable_rust_analyzer(exe: &Path) -> bool {
-    is_runnable_rust_analyzer_with(exe, environment::for_child(&[], Path::is_absolute))
+    is_runnable_rust_analyzer_with(exe, environment::for_child(None, &[], Path::is_absolute))
 }
 
 fn is_runnable_rust_analyzer_with(exe: &Path, vars: Vec<(OsString, OsString)>) -> bool {

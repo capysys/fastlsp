@@ -3,22 +3,25 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 use super::documents::SyncedDocument;
 use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
-use super::session::{run_blocking, WorkspaceSession};
-use super::{lock, DaemonState};
+use super::session::{run_blocking, ClientContext, SessionLease, WorkspaceSession};
+use super::{lock, DaemonState, MAX_REQUEST_LIMIT, REQUEST_TIMEOUT_ENV_VAR};
 use crate::daemon::root::{is_file_on_disk, is_path_within_root, Language};
 use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
     ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
+    DAEMON_STOPPING_CODE, PING_METHOD,
 };
 use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::{DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP};
@@ -53,30 +56,109 @@ pub struct ActiveWorkspaceInfo {
     pub rss_bytes: Option<u64>,
 }
 
+/// Looks after the language server of a request that is given up, for lack of time or because the
+/// client is gone. The server may be the reason.
+#[derive(Default)]
+struct HangWatch(Mutex<Option<(Arc<LspClient>, Instant)>>);
+
+impl HangWatch {
+    fn watch(&self, session: &SessionLease) {
+        *lock(&self.0) = Some((Arc::clone(&session.client), session.since()));
+    }
+
+    fn finish(self) {
+        lock(&self.0).take();
+    }
+}
+
+impl Drop for HangWatch {
+    fn drop(&mut self) {
+        if let Some((client, asked_at)) = lock(&self.0).take() {
+            client.suspect(asked_at);
+        }
+    }
+}
+
 impl DaemonState {
     pub async fn handle_rpc(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
+        self.handle_queued_rpc(req, &Semaphore::new(1)).await
+    }
+
+    /// Handles a request as soon as one of the `permits` is free. The time until then counts, so
+    /// that the client gets an answer in any case.
+    pub(super) async fn handle_queued_rpc(
+        self: &Arc<Self>,
+        req: IpcRequest,
+        permits: &Semaphore,
+    ) -> IpcResponse {
         self.record_activity();
-        let id = req.id;
-
-        let mut outcome = self.dispatch_rpc(&req).await;
-        if let Err(FastLspError::ServerExited(reason)) = &outcome {
-            // The server died while handling the request. Retry once on a new session;
-            // a second death is most likely caused by the request itself.
-            self.logger.warn(
-                "daemon:rpc",
-                &format!("retrying {} on a new session: {reason}", req.method),
-            );
-            outcome = self.dispatch_rpc(&req).await;
-        }
-
+        let limit = req
+            .timeout_ms
+            .map_or(self.config.request_limit, Duration::from_millis)
+            .min(MAX_REQUEST_LIMIT);
+        let work = async {
+            // Clients ask for a sign of life because of what holds the permits.
+            let _permit = match req.method.as_str() {
+                PING_METHOD => None,
+                // Never closed, so this cannot fail.
+                _ => permits.acquire().await.ok(),
+            };
+            self.dispatch_with_retry(&req).await
+        };
+        let outcome = timeout(limit, work).await.unwrap_or_else(|_| {
+            Err(FastLspError::Timeout(format!(
+                "{} timed out after {}s ({REQUEST_TIMEOUT_ENV_VAR})",
+                req.method,
+                limit.as_secs()
+            )))
+        });
         match outcome {
-            Ok(val) => IpcResponse::ok(id, val),
-            Err(err) => IpcResponse::err(id, DAEMON_ERROR_CODE, err.to_string()),
+            Ok(val) => IpcResponse::ok(req.id, val),
+            Err(err) => {
+                let code = match err {
+                    FastLspError::Daemon(DaemonError::ShuttingDown) => DAEMON_STOPPING_CODE,
+                    // Told to stop during a second attempt.
+                    FastLspError::ServerExited(ref exit)
+                        if exit.is_retryable && lock(&self.pool).closed =>
+                    {
+                        DAEMON_STOPPING_CODE
+                    }
+                    _ => DAEMON_ERROR_CODE,
+                };
+                IpcResponse::err(req.id, code, err.to_string())
+            }
         }
     }
 
-    async fn dispatch_rpc(&self, req: &IpcRequest) -> Result<Value> {
+    async fn dispatch_with_retry(self: &Arc<Self>, req: &IpcRequest) -> Result<Value> {
+        match self.dispatch_rpc(req).await {
+            Err(FastLspError::ServerExited(exit)) if exit.is_retryable => {
+                // The server died while handling the request. Retry once on a new session;
+                // a second death is most likely caused by the request itself.
+                self.logger.warn(
+                    "daemon:rpc",
+                    &format!("retrying {} on a new session: {exit}", req.method),
+                );
+                self.dispatch_rpc(req).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn dispatch_rpc(self: &Arc<Self>, req: &IpcRequest) -> Result<Value> {
+        let watch = HangWatch::default();
+        let outcome = self.dispatch_watched(req, &watch).await;
+        watch.finish();
+        outcome
+    }
+
+    async fn dispatch_watched(
+        self: &Arc<Self>,
+        req: &IpcRequest,
+        watch: &HangWatch,
+    ) -> Result<Value> {
         match req.method.as_str() {
+            PING_METHOD => Ok(Value::Null),
             "daemon/status" => Ok(self.rpc_status().await),
             "daemon/shutdown" => {
                 self.logger
@@ -84,10 +166,10 @@ impl DaemonState {
                 self.request_shutdown();
                 Ok(json!({ "stopping": true }))
             }
-            "lsp/check" => self.rpc_check(req).await,
-            "lsp/impact" => self.rpc_impact(req).await,
-            "lsp/context" => self.rpc_context(req).await,
-            "lsp/outline" => self.rpc_outline(req).await,
+            "lsp/check" => self.rpc_check(req, watch).await,
+            "lsp/impact" => self.rpc_impact(req, watch).await,
+            "lsp/context" => self.rpc_context(req, watch).await,
+            "lsp/outline" => self.rpc_outline(req, watch).await,
             other => Err(DaemonError::UnknownMethod(other.to_string()).into()),
         }
     }
@@ -125,12 +207,14 @@ impl DaemonState {
             "ipc_endpoint": ipc_endpoint_display(),
             "log_file": self.logger.log_file_path().map(|path| display_path(&path)),
             "max_workspaces": self.config.max_workspaces,
+            "max_memory_bytes": self.config.max_total_rss_bytes,
+            "request_timeout_secs": self.config.request_limit.as_secs(),
             "idle_ttl_secs": self.config.idle_ttl.as_secs(),
             "active_workspaces": active
         })
     }
 
-    async fn rpc_check(&self, req: &IpcRequest) -> Result<Value> {
+    async fn rpc_check(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let workspace_wide = req
             .params
             .get("workspace_wide")
@@ -145,7 +229,7 @@ impl DaemonState {
         let mut known_changes = HashMap::new();
         loop {
             attempt += 1;
-            let document = self.sync_requested_file(req).await?;
+            let document = self.sync_requested_file(req, watch).await?;
             // Only now, because the file may have been edited until it was read.
             let synced_at = Instant::now();
             let SyncedDocument {
@@ -190,14 +274,17 @@ impl DaemonState {
                     ));
                 }
             }
+            if !summary.is_complete() {
+                client.suspect(started);
+            }
             return Ok(serde_json::to_value(summary)?);
         }
     }
 
-    async fn rpc_impact(&self, req: &IpcRequest) -> Result<Value> {
+    async fn rpc_impact(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let params = &req.params;
         let symbol = required_str_param(params, "symbol")?;
-        let mut document = self.sync_requested_file(req).await?;
+        let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
         let SyncedDocument { session, uri, .. } = document;
@@ -212,10 +299,10 @@ impl DaemonState {
         requested.respond(&uri, answer, &["references"])
     }
 
-    async fn rpc_context(&self, req: &IpcRequest) -> Result<Value> {
+    async fn rpc_context(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let params = &req.params;
         let symbol = required_str_param(params, "symbol")?;
-        let mut document = self.sync_requested_file(req).await?;
+        let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
         let SyncedDocument { session, uri, .. } = document;
@@ -234,8 +321,8 @@ impl DaemonState {
         requested.respond(&uri, answer, &["hover", "definition"])
     }
 
-    async fn rpc_outline(&self, req: &IpcRequest) -> Result<Value> {
-        let SyncedDocument { session, uri, .. } = self.sync_requested_file(req).await?;
+    async fn rpc_outline(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
+        let SyncedDocument { session, uri, .. } = self.sync_requested_file(req, watch).await?;
         let symbols = self.document_symbols(&session.client, &uri).await?;
         Ok(json!({
             "uri": uri,
@@ -278,7 +365,14 @@ impl DaemonState {
     }
 
     /// Syncs the file named by the `file` and `workspace_root` parameters.
-    async fn sync_requested_file(&self, req: &IpcRequest) -> Result<SyncedDocument> {
+    ///
+    /// Goes on if the request is cancelled. Otherwise, the server might have received something
+    /// that nobody keeps account of, or be stopped halfway through its start.
+    async fn sync_requested_file(
+        self: &Arc<Self>,
+        req: &IpcRequest,
+        watch: &HangWatch,
+    ) -> Result<SyncedDocument> {
         let file = required_str_param(&req.params, "file")?;
         // Guessing it from the file would let a link in the path move it.
         let workspace_root = optional_path_param(&req.params, "workspace_root")
@@ -289,8 +383,16 @@ impl DaemonState {
                 workspace_root.display()
             )));
         }
-        self.ensure_synced_file(Path::new(file), &workspace_root, req.client_path.as_deref())
+        let (state, file) = (Arc::clone(self), PathBuf::from(file));
+        let client = ClientContext::of(req);
+        let open = async move { state.open_session(&file, &workspace_root, &client).await };
+        let (session, file) = tokio::spawn(open)
             .await
+            .map_err(DaemonError::BackgroundTask)??;
+        watch.watch(&session);
+        tokio::spawn(Self::sync_file(session, file))
+            .await
+            .map_err(DaemonError::BackgroundTask)?
     }
 }
 
@@ -418,7 +520,7 @@ impl<'a> RequestedSymbol<'a> {
 
     /// Looks the symbol up among those of the document, or else in its text.
     async fn locate(&self, client: &LspClient, uri: &str) -> Result<ResolvedSymbol> {
-        let lookup = tokio::time::timeout(SYMBOL_LOOKUP_LIMIT, client.document_symbol(uri));
+        let lookup = timeout(SYMBOL_LOOKUP_LIMIT, client.document_symbol(uri));
         let symbols = match lookup.await {
             Ok(symbols) => null_unless_exited(symbols)?,
             Err(_) => Value::Null,
@@ -503,16 +605,12 @@ mod tests {
     async fn rejected_requests_keep_their_wire_format() {
         let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
         let respond = |method: &str, params: Value| {
-            let request = IpcRequest {
-                id: 7,
-                method: method.to_string(),
-                params,
-                client_path: None,
-            };
+            let request = IpcRequest::new(7, method, params);
             let state = Arc::clone(&state);
             async move { serde_json::to_value(state.handle_rpc(request).await).unwrap() }
         };
-        let failure = |message: &str| json!({ "id": 7, "result": null, "error": { "code": -32000, "message": message } });
+        let error = |code: i32, message: &str| json!({ "id": 7, "result": null, "error": { "code": code, "message": message } });
+        let failure = |message: &str| error(-32000, message);
 
         assert_eq!(
             respond("lsp/unknown", json!({})).await,
@@ -545,7 +643,7 @@ mod tests {
         let params = json!({ "file": root.join("src/lib.rs"), "workspace_root": root });
         assert_eq!(
             respond("lsp/outline", params).await,
-            failure("daemon unavailable: the daemon is shutting down")
+            error(-32001, "daemon unavailable: the daemon is shutting down")
         );
     }
 

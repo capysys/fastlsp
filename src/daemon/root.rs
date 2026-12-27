@@ -200,6 +200,27 @@ fn has_git_dir(dir: &Path) -> bool {
     metadata_on_disk(&dir.join(".git")).is_some()
 }
 
+/// Returns true if `dir` is the root of a linked worktree, as opposed to a submodule, which is part
+/// of the checkout around it.
+pub fn is_linked_worktree(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let is_file = metadata_on_disk(&dot_git).is_some_and(|metadata| metadata.is_file());
+    is_file
+        && read_git_file(&dot_git).is_some_and(|contents| {
+            let git_dir = parse_gitdir_pointer(&contents).map(Path::new);
+            let parent = git_dir.and_then(Path::parent).and_then(Path::file_name);
+            parent.is_some_and(|name| name == "worktrees")
+        })
+}
+
+/// Returns true if `path`, which is in `root`, belongs to a linked worktree somewhere below `root`.
+/// What happens there is of no concern to the checkout in `root`.
+pub fn is_in_nested_worktree(path: &Path, root: &Path) -> bool {
+    path.ancestors()
+        .take_while(|dir| !is_path_within_root(root, dir))
+        .any(is_linked_worktree)
+}
+
 /// Walks upward from `start_dir` to find the nearest manifest for `language`.
 ///
 /// Primary manifests (e.g., `tsconfig.json`/`jsconfig.json`) take precedence over

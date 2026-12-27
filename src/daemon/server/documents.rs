@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::session::SessionLease;
+use super::session::{ClientContext, SessionLease};
 use super::{lock, DaemonState};
 use crate::daemon::files::read_source_text;
 use crate::daemon::root::{
@@ -35,14 +35,14 @@ impl SyncedDocument {
 }
 
 impl DaemonState {
-    /// Ensures a language server session is warm for `file_path`, enforces strict
-    /// workspace path confinement, and synchronizes disk edits and watched file events.
-    pub(super) async fn ensure_synced_file(
+    /// Ensures a language server session is warm for `file_path` and enforces strict workspace path
+    /// confinement. Returns the canonical path as well.
+    pub(super) async fn open_session(
         &self,
         file_path: &Path,
         workspace_root: &Path,
-        client_path: Option<&str>,
-    ) -> Result<SyncedDocument> {
+        client: &ClientContext,
+    ) -> Result<(SessionLease, PathBuf)> {
         let canonical_file = match confine_path_to_workspace(file_path, workspace_root) {
             Err(err @ FastLspError::FileNotFound(_)) => {
                 // The requested file is gone, and a server may still have it open.
@@ -51,18 +51,26 @@ impl DaemonState {
             }
             other => other?,
         };
-        let key = resolve_workspace(&canonical_file)?;
-        if !is_path_within_root(&canonical_file, &key.manifest_root) {
+        let workspace = resolve_workspace(&canonical_file)?;
+        if !is_path_within_root(&canonical_file, &workspace.manifest_root) {
             return Err(FastLspError::SecurityPolicy(format!(
                 "path '{}' resolves outside resolved workspace manifest root '{}'",
                 file_path.display(),
-                key.manifest_root.display()
+                workspace.manifest_root.display()
             )));
         }
 
-        let session = self.acquire_session(&key, client_path).await?;
-        let client = &session.client;
+        let key = self.session_key(workspace, client).await?;
+        let session = self.acquire_session(&key, client).await?;
+        Ok((session, canonical_file))
+    }
 
+    /// Synchronizes `canonical_file`, other disk edits and watched file events.
+    pub(super) async fn sync_file(
+        session: SessionLease,
+        canonical_file: PathBuf,
+    ) -> Result<SyncedDocument> {
+        let client = &session.client;
         let mut documents = session.documents.lock().await;
         session.send_watched_events(&mut documents).await?;
         session.reload_unread_files(&mut documents).await?;

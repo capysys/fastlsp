@@ -1,15 +1,18 @@
 //! A single language server session and how it is started.
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
-use crate::daemon::registry::{load_repo_config, load_user_config, resolve_server, SearchPath};
+use crate::daemon::registry::{
+    load_repo_config, load_user_config, resolve_server, toolchain_id, SearchPath,
+};
 use crate::daemon::root::{
     cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
 };
@@ -17,8 +20,10 @@ use crate::daemon::sync::{
     changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, SyncAction,
     WatchedFileEvent, WorkspaceWatcher,
 };
+use crate::environment::ClientEnv;
 use crate::error::{DaemonError, Result};
-use crate::lsp::client::LspClient;
+use crate::ipc::IpcRequest;
+use crate::lsp::client::{ClientUse, LspClient};
 use crate::lsp::readiness::QueryScope;
 use crate::lsp::uri::path_to_uri;
 
@@ -29,6 +34,52 @@ const MAX_COMPARED_FILES: usize = 64;
 /// watchers. Until then, it answers for the old one, and it gives no sign of having noticed. This
 /// is twice the time for which it puts off the reload itself.
 const CONFIG_RELOAD_DELAY: Duration = Duration::from_millis(500);
+
+/// How long it is remembered which tools a client uses. Until then, one that was installed or
+/// removed in the meantime makes no difference.
+const TOOLCHAIN_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// Number of remembered toolchains above which outdated ones are forgotten.
+const MAX_REMEMBERED_TOOLCHAINS: usize = 256;
+
+/// What a server depends on. Clients only share one if all of it is the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SessionKey {
+    workspace: WorkspaceKey,
+    /// See [`toolchain_id`].
+    toolchain: u64,
+}
+
+impl Deref for SessionKey {
+    type Target = WorkspaceKey;
+
+    fn deref(&self) -> &WorkspaceKey {
+        &self.workspace
+    }
+}
+
+/// What a request says about the process that sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ClientContext {
+    path: Option<String>,
+    env: Option<ClientEnv>,
+}
+
+impl ClientContext {
+    pub(super) fn of(request: &IpcRequest) -> Self {
+        Self {
+            path: request.client_path.clone(),
+            env: request.client_env.clone(),
+        }
+    }
+
+    fn search_path(&self) -> SearchPath {
+        SearchPath::from_env(self.path.as_deref()).with_env(self.env.clone())
+    }
+}
+
+/// Toolchains found lately and when.
+pub(super) type ToolchainIds = HashMap<(WorkspaceKey, ClientContext), (u64, Instant)>;
 
 /// A running language server together with everything needed to keep it in sync.
 ///
@@ -48,18 +99,25 @@ pub(super) struct WorkspaceSession {
     config_changed_at: Mutex<Option<Instant>>,
     /// Set once the server was told about a change that [`Self::is_config_outdated`] is about.
     config_outdated: AtomicBool,
-    /// Number of [`SessionLease`]s.
-    leases: AtomicUsize,
 }
 
 /// Use of a session by one request. The session is not evicted until all of them are dropped.
-pub(super) struct SessionLease(Arc<WorkspaceSession>);
+pub(super) struct SessionLease {
+    session: Arc<WorkspaceSession>,
+    in_use: ClientUse,
+}
 
 impl SessionLease {
     /// Must only be called for a session in the pool while holding the lock of the pool.
     pub(super) fn new(session: &Arc<WorkspaceSession>) -> Self {
-        session.leases.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(session))
+        Self {
+            session: Arc::clone(session),
+            in_use: session.client.begin_use(),
+        }
+    }
+
+    pub(super) fn since(&self) -> Instant {
+        self.in_use.since()
     }
 }
 
@@ -67,20 +125,14 @@ impl Deref for SessionLease {
     type Target = WorkspaceSession;
 
     fn deref(&self) -> &WorkspaceSession {
-        &self.0
-    }
-}
-
-impl Drop for SessionLease {
-    fn drop(&mut self) {
-        self.0.leases.fetch_sub(1, Ordering::SeqCst);
+        &self.session
     }
 }
 
 impl WorkspaceSession {
     /// Returns true while any request is using this session.
     pub(super) fn is_in_use(&self) -> bool {
-        self.leases.load(Ordering::SeqCst) > 0
+        self.client.is_in_use()
     }
 
     /// Returns why this session can no longer be used, if that is the case.
@@ -282,15 +334,52 @@ impl WorkspaceSession {
 }
 
 impl DaemonState {
+    /// Returns the key of the session for the requests of `client` in `workspace`.
+    pub(super) async fn session_key(
+        &self,
+        workspace: WorkspaceKey,
+        client: &ClientContext,
+    ) -> Result<SessionKey> {
+        let remembered = (workspace, client.clone());
+        let known = lock(&self.toolchains).get(&remembered).copied();
+        if let Some((toolchain, found_at)) = known {
+            if found_at.elapsed() < TOOLCHAIN_MAX_AGE {
+                let workspace = remembered.0;
+                return Ok(SessionKey {
+                    workspace,
+                    toolchain,
+                });
+            }
+        }
+        let (workspace, search) = (remembered.0.clone(), client.search_path());
+        let toolchain = run_blocking(move || {
+            // A broken configuration is reported when a server is started.
+            let global = load_user_config().unwrap_or_default();
+            let (language, root) = (workspace.language, &workspace.manifest_root);
+            Ok(toolchain_id(language, root, &global, &search))
+        })
+        .await?;
+        let key = SessionKey {
+            workspace: remembered.0.clone(),
+            toolchain,
+        };
+        let mut toolchains = lock(&self.toolchains);
+        if toolchains.len() >= MAX_REMEMBERED_TOOLCHAINS {
+            toolchains.retain(|_, (_, found_at)| found_at.elapsed() < TOOLCHAIN_MAX_AGE);
+        }
+        toolchains.insert(remembered, (toolchain, Instant::now()));
+        Ok(key)
+    }
+
     pub(super) async fn start_session(
         &self,
-        key: &WorkspaceKey,
-        client_path: Option<&str>,
+        key: &SessionKey,
+        client: &ClientContext,
     ) -> Result<WorkspaceSession> {
         // Reading configuration and probing for servers block, the latter even runs
         // `rust-analyzer --version`, so keep them away from the threads serving requests.
         let (language, root) = (key.language, key.manifest_root.clone());
-        let search = SearchPath::from_env(client_path);
+        let search = client.search_path();
         let (resolved, git_head, (project_root, diagnostics_root)) = run_blocking(move || {
             let global_cfg = load_user_config()?;
             let repo_cfg = load_repo_config(&root, &global_cfg)?;
@@ -322,9 +411,13 @@ impl DaemonState {
             &key.manifest_root,
             &diagnostics_root,
             key.language,
+            self.config.hang_limit(),
             self.logger.clone(),
         )
         .await?;
+        if lock(&self.pool).hung.remove(key) {
+            client.allow_more_time();
+        }
 
         Ok(WorkspaceSession {
             client: Arc::new(client),
@@ -337,7 +430,6 @@ impl DaemonState {
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
             )),
-            leases: AtomicUsize::new(0),
         })
     }
 }

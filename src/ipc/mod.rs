@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,8 +23,21 @@ pub mod windows;
 /// Maximum length-prefixed IPC frame payload size (64 MB).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// Error code of every failure the daemon reports.
+/// Error code of the failures the daemon reports.
 pub const DAEMON_ERROR_CODE: i32 = -32000;
+
+/// Error code for requests that failed only because the daemon is shutting down. The next daemon
+/// can answer them.
+pub const DAEMON_STOPPING_CODE: i32 = -32001;
+
+/// Method that cancels the request of the same connection whose id is the parameter `id`.
+pub const CANCEL_METHOD: &str = "daemon/cancel";
+
+/// Method that does nothing. The answer shows that the daemon is still working.
+pub const PING_METHOD: &str = "daemon/ping";
+
+/// Limit for both sides of the handshake, which takes no work.
+pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Initial handshake sent by a CLI/MCP shim immediately after opening an IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +115,28 @@ pub struct IpcRequest {
     /// need. The daemon's own `PATH` is that of whichever process started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_path: Option<String>,
+    /// Variables of the client that decide what language servers find and report, see
+    /// [`crate::environment::for_request`]. The daemon's own are those of whichever process
+    /// started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_env: Option<BTreeMap<String, String>>,
+    /// Time after which the client gives up. The daemon then answers with an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl IpcRequest {
+    /// Creates a request without anything specific to the client.
+    pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            id,
+            method: method.into(),
+            params,
+            client_path: None,
+            client_env: None,
+            timeout_ms: None,
+        }
+    }
 }
 
 /// JSON-RPC style IPC error object.
@@ -266,6 +304,18 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Returns the size of the physical memory in bytes.
+pub fn physical_memory_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::physical_memory_bytes()
+    }
+    #[cfg(unix)]
+    {
+        unix::physical_memory_bytes()
+    }
+}
+
 /// Runs [`process_rss_bytes`] without blocking the calling task.
 pub async fn measure_rss_bytes(pid: u32) -> Option<u64> {
     tokio::task::spawn_blocking(move || process_rss_bytes(pid))
@@ -288,10 +338,10 @@ mod tests {
     #[tokio::test]
     async fn framing_round_trip_and_max_frame_rejection() {
         let req = IpcRequest {
-            id: 42,
-            method: "daemon/status".to_string(),
-            params: serde_json::json!({ "verbose": true }),
             client_path: Some("/opt/node/bin".to_string()),
+            client_env: Some(BTreeMap::from([("GOOS".to_string(), "linux".to_string())])),
+            timeout_ms: Some(1500),
+            ..IpcRequest::new(42, "daemon/status", serde_json::json!({ "verbose": true }))
         };
 
         let mut buf = Vec::new();
@@ -315,11 +365,14 @@ mod tests {
     }
 
     #[test]
-    fn client_path_is_optional_on_the_wire() {
-        // Sent by clients that do not know the field yet.
+    fn details_of_the_client_are_optional_on_the_wire() {
+        // Sent by clients that do not know the fields yet.
         let raw = serde_json::json!({ "id": 1, "method": "lsp/check", "params": {} });
         let request: IpcRequest = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(request.client_path, None);
+        assert_eq!(
+            request,
+            IpcRequest::new(1, "lsp/check", raw["params"].clone())
+        );
         assert_eq!(serde_json::to_value(&request).unwrap(), raw);
     }
 

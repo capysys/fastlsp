@@ -384,7 +384,7 @@ impl LspClient {
             activity.borrow_and_update();
             if !self.is_alive() {
                 return Err(FastLspError::ServerExited(
-                    "process ended while waiting for diagnostics".to_string(),
+                    "process ended while waiting for diagnostics".into(),
                 ));
             }
 

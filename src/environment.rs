@@ -4,14 +4,16 @@
 //! build scripts. They therefore only get variables that are known to be needed and to hold no
 //! secrets, instead of all but those that look like one.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::daemon::registry::load_user_config;
 
-/// Variables that are passed on. Upper and lower case are the same.
-const PASSED_NAMES: &[&str] = &[
+/// Variables of the user and the system that are passed on. All clients of the daemon share the
+/// values it was started with. Upper and lower case are the same.
+const SHARED_NAMES: &[&str] = &[
     // System and user
     "PATH",
     "PATHEXT",
@@ -51,6 +53,11 @@ const PASSED_NAMES: &[&str] = &[
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
+];
+
+/// Variables that are passed on and decide what a server finds and reports. They may differ
+/// between shells and projects, so every client gets servers with its own values.
+const TOOLCHAIN_NAMES: &[&str] = &[
     // C toolchains, for build scripts and cgo
     "CC",
     "CXX",
@@ -134,8 +141,8 @@ const PASSED_NAMES: &[&str] = &[
     "PYTHONHASHSEED",
 ];
 
-/// Beginnings of further names that are passed on.
-const PASSED_PREFIXES: &[&str] = &[
+/// Beginnings of further names like those in [`SHARED_NAMES`].
+const SHARED_PREFIXES: &[&str] = &[
     "FASTLSP_",
     "LC_",
     "XDG_",
@@ -144,6 +151,10 @@ const PASSED_PREFIXES: &[&str] = &[
     "PROGRAMW6432",
     "COMMONPROGRAMFILES",
     "COMMONPROGRAMW6432",
+];
+
+/// Beginnings of further names like those in [`TOOLCHAIN_NAMES`].
+const TOOLCHAIN_PREFIXES: &[&str] = &[
     "RUST",
     "CARGO_",
     "CC_",
@@ -167,6 +178,28 @@ const PASSED_PREFIXES: &[&str] = &[
     "UV_",
     "NIX_",
 ];
+
+/// Differ between shells and editors with the same tools, and do not change what a server reports.
+/// They are passed on, but are no reason to start another server.
+const PER_SHELL_NAMES: &[&str] = &[
+    "CONDA_SHLVL",
+    "MISE_SHELL",
+    "PNPM_HOME",
+    "PYENV_SHELL",
+    "PYTHONDONTWRITEBYTECODE",
+    "PYTHONHASHSEED",
+    "PYTHONIOENCODING",
+    "PYTHONUNBUFFERED",
+    "PYTHONUTF8",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "RUST_LOG",
+    "VOLTA_HOME",
+];
+
+/// Beginnings of further names like those in [`PER_SHELL_NAMES`]. Which Node.js they lead to shows
+/// in `PATH`.
+const PER_SHELL_PREFIXES: &[&str] = &["FNM_", "NVM_"];
 
 /// Parts of names that hold secrets, whatever the lists above say. An example is
 /// `CARGO_REGISTRY_TOKEN`.
@@ -223,17 +256,57 @@ const NO_CURRENT_DIRECTORY: &str = "NoDefaultCurrentDirectoryInExePath";
 pub fn for_daemon() -> Vec<(OsString, OsString)> {
     // The daemon reports what is wrong with the configuration when it needs it.
     let config = load_user_config().unwrap_or_default();
-    for_child(&config.pass_env, Path::is_absolute)
+    for_child(None, &config.pass_env, Path::is_absolute)
+}
+
+/// Variables that a client sends with its requests.
+pub type ClientEnv = BTreeMap<String, String>;
+
+/// Returns the variables of this process that language servers have to get for its requests: those
+/// about toolchains and those named in the configuration of the user.
+pub fn for_request() -> ClientEnv {
+    // The daemon reports what is wrong with the configuration.
+    let config = load_user_config().unwrap_or_default();
+    of_client(env::vars_os(), &config.pass_env)
+}
+
+fn of_client(vars: impl Iterator<Item = (OsString, OsString)>, pass_env: &[String]) -> ClientEnv {
+    select(vars, pass_env, Path::is_absolute)
+        .into_iter()
+        .filter(|(name, _)| !is_shared(name))
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// Returns the variables that make two clients need different servers if their values differ.
+pub fn relevant_to_servers(client_env: &ClientEnv) -> impl Iterator<Item = (&String, &String)> {
+    client_env.iter().filter(|(name, _)| {
+        !is_listed(
+            &name.to_ascii_uppercase(),
+            PER_SHELL_NAMES,
+            PER_SHELL_PREFIXES,
+        )
+    })
 }
 
 /// Returns the variables of this process that are safe to pass on, and those named by `pass_env`.
 /// Paths and lists of paths only keep what `is_trusted` accepts.
+///
+/// With `client_env`, everything that is not the same for all clients comes from there. A variable
+/// that the client does not have is then missing, even if this process has it.
 pub fn for_child(
+    client_env: Option<&ClientEnv>,
     pass_env: &[String],
     is_trusted: impl Fn(&Path) -> bool,
 ) -> Vec<(OsString, OsString)> {
+    let own = env::vars_os().filter(|(name, _)| client_env.is_none() || is_shared(name));
+    let of_client = client_env
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .filter(|(name, _)| !is_shared(name));
     #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows adds one"))]
-    let mut vars = select(env::vars_os(), pass_env, is_trusted);
+    let mut vars = select(own.chain(of_client), pass_env, is_trusted);
     #[cfg(windows)]
     {
         vars.retain(|(name, _)| !name.eq_ignore_ascii_case(NO_CURRENT_DIRECTORY));
@@ -279,9 +352,20 @@ fn select(
     .collect()
 }
 
+fn is_listed(upper: &str, names: &[&str], prefixes: &[&str]) -> bool {
+    names.contains(&upper) || prefixes.iter().any(|start| upper.starts_with(start))
+}
+
 fn is_passed(upper: &str) -> bool {
-    (PASSED_NAMES.contains(&upper) || PASSED_PREFIXES.iter().any(|start| upper.starts_with(start)))
+    (is_listed(upper, SHARED_NAMES, SHARED_PREFIXES)
+        || is_listed(upper, TOOLCHAIN_NAMES, TOOLCHAIN_PREFIXES))
         && !SECRET_PARTS.iter().any(|part| upper.contains(part))
+}
+
+/// Returns true for variables that all clients share.
+fn is_shared(name: &OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    is_listed(&upper, SHARED_NAMES, SHARED_PREFIXES)
 }
 
 /// Returns true for URLs with a user name, which come with a password or are one themselves.
@@ -344,6 +428,58 @@ mod tests {
     }
 
     #[test]
+    fn clients_send_what_differs_between_them_and_no_secrets() {
+        let vars = |list: &[(&str, &str)]| {
+            let list: Vec<(OsString, OsString)> = list
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            list.into_iter()
+        };
+        let all = [
+            ("PATH", "/bin"),
+            ("TERM", "xterm"),
+            ("FASTLSP_CLIENT", "x"),
+            ("GOFLAGS", "-tags=a"),
+            ("RUST_LOG", "debug"),
+            ("CARGO_REGISTRY_TOKEN", "x"),
+            ("MY_TOKEN", "x"),
+            ("ANYTHING", "x"),
+        ];
+        let sent = of_client(vars(&all), &["MY_TOKEN".to_string()]);
+        let names: Vec<_> = sent.keys().collect();
+        assert_eq!(names, ["GOFLAGS", "MY_TOKEN", "RUST_LOG"]);
+        let relevant: Vec<_> = relevant_to_servers(&sent).map(|(name, _)| name).collect();
+        assert_eq!(relevant, ["GOFLAGS", "MY_TOKEN"]);
+    }
+
+    #[test]
+    fn servers_get_the_variables_of_the_client_instead_of_the_own_ones() {
+        let client = ClientEnv::from(
+            [
+                ("GOFLAGS", "-tags=a"),
+                // Neither belongs there, whoever sent it.
+                ("PATH", "/client/bin"),
+                ("GITHUB_TOKEN", "x"),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
+        let get = |vars: &[(OsString, OsString)], wanted: &str| {
+            vars.iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                .map(|(_, value)| value.clone())
+        };
+        let own = for_child(None, &[], Path::is_absolute);
+        // Tests run with many variables of Cargo.
+        assert!(get(&own, "CARGO_MANIFEST_DIR").is_some());
+        let vars = for_child(Some(&client), &[], Path::is_absolute);
+        assert_eq!(get(&vars, "GOFLAGS"), Some("-tags=a".into()));
+        assert_eq!(get(&vars, "CARGO_MANIFEST_DIR"), None);
+        assert_eq!(get(&vars, "GITHUB_TOKEN"), None);
+        assert_eq!(get(&vars, "PATH"), get(&own, "PATH"));
+    }
+
+    #[test]
     fn code_is_only_loaded_from_trusted_directories() {
         let tmp = tempfile::tempdir().unwrap();
         let [ours, theirs] = ["ours", "theirs"].map(|name| tmp.path().join(name));
@@ -394,7 +530,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn programs_are_not_searched_in_the_current_directory() {
-        let vars = for_child(&[], |_| true);
+        let vars = for_child(None, &[], |_| true);
         let set = vars.iter().filter(|(name, _)| name == NO_CURRENT_DIRECTORY);
         assert_eq!(set.map(|(_, value)| value).collect::<Vec<_>>(), ["1"]);
     }

@@ -1,14 +1,13 @@
 //! Pool of warm language server sessions with LRU and idle eviction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::OnceCell;
 
-use super::session::{SessionLease, WorkspaceSession};
+use super::session::{ClientContext, SessionKey, SessionLease, WorkspaceSession};
 use super::{lock, DaemonState};
-use crate::daemon::root::WorkspaceKey;
 use crate::error::{DaemonError, FastLspError, Result};
 
 /// Deterministic LRU + idle-TTL eviction tracker for active workspace sessions.
@@ -71,6 +70,13 @@ impl<K: Eq + std::hash::Hash + Clone> WorkspaceLru<K> {
         expired
     }
 
+    /// Returns all keys, starting with the least recently used one.
+    pub fn oldest_first(&self) -> Vec<K> {
+        let mut entries: Vec<_> = self.last_used.iter().collect();
+        entries.sort_by_key(|(_, at)| **at);
+        entries.into_iter().map(|(key, _)| key.clone()).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.last_used.len()
     }
@@ -91,7 +97,7 @@ fn ready_session(slot: &SessionSlot) -> Option<&Arc<WorkspaceSession>> {
     slot.get().and_then(|outcome| outcome.as_ref().ok())
 }
 
-fn is_in_use(slots: &HashMap<WorkspaceKey, Arc<SessionSlot>>, key: &WorkspaceKey) -> bool {
+fn is_in_use(slots: &HashMap<SessionKey, Arc<SessionSlot>>, key: &SessionKey) -> bool {
     slots
         .get(key)
         .and_then(|slot| ready_session(slot))
@@ -101,9 +107,11 @@ fn is_in_use(slots: &HashMap<WorkspaceKey, Arc<SessionSlot>>, key: &WorkspaceKey
 /// Bookkeeping of all sessions. Its lock only guards lookups and is never held while
 /// waiting for a language server or the disk.
 pub(super) struct SessionPool {
-    pub(super) slots: HashMap<WorkspaceKey, Arc<SessionSlot>>,
+    pub(super) slots: HashMap<SessionKey, Arc<SessionSlot>>,
     /// Use order of the sessions that finished starting.
-    pub(super) lru: WorkspaceLru<WorkspaceKey>,
+    pub(super) lru: WorkspaceLru<SessionKey>,
+    /// Keys whose latest server was ended because it was hung, until another one is started.
+    pub(super) hung: HashSet<SessionKey>,
     /// Set on shutdown, after which no session is started anymore.
     pub(super) closed: bool,
 }
@@ -113,17 +121,22 @@ impl SessionPool {
         Self {
             slots: HashMap::new(),
             lru: WorkspaceLru::new(max_workspaces),
+            hung: HashSet::new(),
             closed: false,
         }
     }
 
-    pub(super) fn remove(&mut self, key: &WorkspaceKey) -> Option<Arc<WorkspaceSession>> {
+    pub(super) fn remove(&mut self, key: &SessionKey) -> Option<Arc<WorkspaceSession>> {
         self.lru.remove(key);
-        ready_session(&*self.slots.remove(key)?).cloned()
+        let session = ready_session(&*self.slots.remove(key)?).cloned()?;
+        if session.client.is_hung() {
+            self.hung.insert(key.clone());
+        }
+        Some(session)
     }
 
     /// Removes the least recently used sessions above the limit, except those in use.
-    pub(super) fn evict_excess(&mut self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+    pub(super) fn evict_excess(&mut self) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
         let slots = &self.slots;
         let keys = self.lru.evict_excess(|key| is_in_use(slots, key));
         self.remove_all(keys)
@@ -134,29 +147,26 @@ impl SessionPool {
         &mut self,
         now: Instant,
         ttl: Duration,
-    ) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+    ) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
         let slots = &self.slots;
         let keys = self.lru.evict_idle(now, ttl, |key| is_in_use(slots, key));
         self.remove_all(keys)
     }
 
-    fn remove_all(
-        &mut self,
-        keys: Vec<WorkspaceKey>,
-    ) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+    fn remove_all(&mut self, keys: Vec<SessionKey>) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
         keys.into_iter()
             .filter_map(|key| self.remove(&key).map(|session| (key, session)))
             .collect()
     }
 
     /// Returns true while `slot` has not been removed or replaced.
-    pub(super) fn is_current(&self, key: &WorkspaceKey, slot: &Arc<SessionSlot>) -> bool {
+    pub(super) fn is_current(&self, key: &SessionKey, slot: &Arc<SessionSlot>) -> bool {
         self.slots
             .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, slot))
     }
 
-    pub(super) fn ready(&self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+    pub(super) fn ready(&self) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
         self.slots
             .iter()
             .filter_map(|(key, slot)| Some((key.clone(), Arc::clone(ready_session(slot)?))))
@@ -164,7 +174,7 @@ impl SessionPool {
     }
 
     /// Removes every session whose language server process is gone.
-    pub(super) fn take_dead(&mut self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+    pub(super) fn take_dead(&mut self) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
         let mut dead = self.ready();
         dead.retain(|(_, session)| !session.client.is_alive());
         for (key, _) in &dead {
@@ -211,12 +221,11 @@ impl DaemonState {
     /// died, or it can no longer be kept in sync.
     ///
     /// Concurrent requests for the same workspace share a single start, while requests for
-    /// other workspaces are never held up by it. A new server is also looked for in
-    /// `client_path`.
+    /// other workspaces are never held up by it. A new server gets what is in `client`.
     pub(super) async fn acquire_session(
         &self,
-        key: &WorkspaceKey,
-        client_path: Option<&str>,
+        key: &SessionKey,
+        client: &ClientContext,
     ) -> Result<SessionLease> {
         loop {
             let slot = {
@@ -233,7 +242,7 @@ impl DaemonState {
                 .get_or_init(|| {
                     started_here = true;
                     async {
-                        self.start_session(key, client_path)
+                        self.start_session(key, client)
                             .await
                             .map(Arc::new)
                             .map_err(Arc::new)
@@ -302,7 +311,7 @@ impl DaemonState {
     }
 
     /// Removes `slot` from the pool. Returns false if it had already been removed.
-    fn remove_slot(&self, key: &WorkspaceKey, slot: &Arc<SessionSlot>) -> bool {
+    fn remove_slot(&self, key: &SessionKey, slot: &Arc<SessionSlot>) -> bool {
         let mut pool = lock(&self.pool);
         let current = pool.is_current(key, slot);
         if current {
@@ -315,7 +324,7 @@ impl DaemonState {
     /// still there or had already been removed.
     pub(super) fn remove_unused_session(
         &self,
-        key: &WorkspaceKey,
+        key: &SessionKey,
         session: &Arc<WorkspaceSession>,
     ) -> bool {
         let mut pool = lock(&self.pool);
@@ -354,6 +363,7 @@ mod tests {
         assert!(lru.evict_excess(|_| false).is_empty());
 
         lru.touch("ws-d", t4);
+        assert_eq!(lru.oldest_first(), ["ws-b", "ws-c", "ws-a", "ws-d"]);
         assert_eq!(lru.evict_excess(|_| false), ["ws-b"]);
         assert_eq!(lru.len(), 3);
     }

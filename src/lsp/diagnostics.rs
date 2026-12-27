@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::daemon::root::is_path_within_root;
+use crate::daemon::root::{is_in_nested_worktree, is_path_within_root};
 use crate::lsp::encoding::{Position, Range};
 use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::{CheckScope, CheckStatus, Verdict};
@@ -184,7 +184,8 @@ impl QueryTarget<'_> {
         match self {
             Self::File(target) => target == uri,
             Self::Directory(dir) => {
-                uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, dir))
+                !entry.in_other_worktree
+                    && uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, dir))
             }
             Self::Workspace => !entry.external,
         }
@@ -207,8 +208,10 @@ struct UriDiagnosticsEntry {
     push_version: Option<i64>,
     /// The server had nothing left to analyze after the latest `publishDiagnostics`.
     push_is_final: bool,
-    /// The file lies outside the workspace root.
+    /// The file lies outside the workspace root or in another worktree.
     external: bool,
+    /// The file lies in a linked worktree below the workspace root.
+    in_other_worktree: bool,
     /// Value of the update counter when this entry last changed.
     updated: u64,
 }
@@ -293,7 +296,8 @@ impl DiagnosticsStore {
     fn entry(&mut self, uri: String) -> &mut UriDiagnosticsEntry {
         self.updates += 1;
         if !self.by_uri.contains_key(&uri) {
-            let external = !self.is_workspace_uri(&uri);
+            let in_other_worktree = self.is_in_other_worktree(&uri);
+            let external = in_other_worktree || !self.is_workspace_uri(&uri);
             if external {
                 if self.external_count >= MAX_EXTERNAL_FILES {
                     self.drop_oldest_external();
@@ -302,6 +306,7 @@ impl DiagnosticsStore {
             }
             let entry = UriDiagnosticsEntry {
                 external,
+                in_other_worktree,
                 ..UriDiagnosticsEntry::default()
             };
             self.by_uri.insert(uri.clone(), entry);
@@ -507,6 +512,13 @@ impl DiagnosticsStore {
             .as_deref()
             .is_none_or(|root| uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, root)))
     }
+
+    fn is_in_other_worktree(&self, uri: &str) -> bool {
+        let (Some(root), Ok(path)) = (&self.workspace_root, uri_to_path(uri)) else {
+            return false;
+        };
+        is_path_within_root(&path, root) && is_in_nested_worktree(&path, root)
+    }
 }
 
 fn parse_lsp_range(val: &Value) -> Option<Range> {
@@ -524,6 +536,7 @@ fn parse_lsp_position(val: &Value) -> Option<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::uri::path_to_uri;
 
     #[test]
     fn only_the_latest_push_can_be_final() {
@@ -647,6 +660,39 @@ mod tests {
             messages(&store.query(QueryTarget::File(outside), MAX_DIAGNOSTICS_CAP)),
             vec![outside]
         );
+    }
+
+    #[test]
+    fn files_of_nested_worktrees_do_not_belong_to_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Itself a linked worktree, which makes no difference for its own files.
+        let root = tmp.path().join("main");
+        let nested = root.join("worktrees").join("feature");
+        let submodule = root.join("vendor");
+        for (dir, git_dir) in [
+            (&root, "/repo/.git/worktrees/main"),
+            (&nested, "/repo/.git/worktrees/feature"),
+            (&submodule, "/repo/.git/modules/vendor"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".git"), format!("gitdir: {git_dir}\n")).unwrap();
+        }
+        let mut store = DiagnosticsStore::with_workspace_root(root.clone());
+        let mut uris = Vec::new();
+        for dir in [&root, &submodule, &nested] {
+            let uri = path_to_uri(&dir.join("a.rs")).unwrap();
+            let item = mk_diag(&uri, 0, DiagnosticSeverity::Error, &uri);
+            store.update_push(uri.clone(), None, vec![item]);
+            uris.push(uri);
+        }
+        let own: std::collections::BTreeSet<&str> = uris[..2].iter().map(String::as_str).collect();
+        for target in [QueryTarget::Workspace, QueryTarget::Directory(&root)] {
+            let summary = store.query(target, MAX_DIAGNOSTICS_CAP);
+            let found = summary.diagnostics.iter().map(|item| item.uri.as_str());
+            assert_eq!(found.collect::<std::collections::BTreeSet<_>>(), own);
+        }
+        let file = store.query(QueryTarget::File(&uris[2]), MAX_DIAGNOSTICS_CAP);
+        assert_eq!(file.total_count, 1);
     }
 
     #[test]

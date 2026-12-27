@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::sync::DEFAULT_MAX_OPEN_DOCUMENTS;
+use crate::ipc::physical_memory_bytes;
 use crate::lsp::settle::WaitLimits;
 
 /// Environment variable overriding the idle eviction and daemon shutdown timeout in seconds.
@@ -35,6 +36,24 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_
 /// Default memory limit of one language server including its child processes (2 GiB).
 pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Environment variable overriding the memory limit for all language servers together, in MB.
+pub const MAX_MEMORY_ENV_VAR: &str = "FASTLSP_MAX_MEMORY_MB";
+
+/// Lowest memory limit that can be configured, in MB.
+pub const MIN_MAX_MEMORY_MB: u64 = 256;
+
+/// Environment variable overriding after how many seconds a request fails.
+pub const REQUEST_TIMEOUT_ENV_VAR: &str = "FASTLSP_REQUEST_TIMEOUT_SECS";
+
+/// Default time after which a request fails.
+pub const DEFAULT_REQUEST_LIMIT: Duration = Duration::from_secs(120);
+
+/// Longest time after which requests can be made to fail.
+pub const MAX_REQUEST_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Time that requests get in addition to a configured time for loading the project.
+const TIME_AFTER_INDEXING: Duration = Duration::from_secs(90);
+
 /// Environment variable overriding how many seconds requests wait for a language server to
 /// load a project.
 pub const INDEXING_TIMEOUT_ENV_VAR: &str = "FASTLSP_INDEXING_TIMEOUT_SECS";
@@ -49,6 +68,30 @@ pub fn parse_indexing_timeout_secs(raw: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(
         secs.clamp(1, MAX_INDEXING_TIMEOUT_SECS),
     ))
+}
+
+/// Parses and clamps an optional `FASTLSP_REQUEST_TIMEOUT_SECS` value.
+pub fn parse_request_timeout_secs(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(
+        secs.clamp(1, MAX_REQUEST_LIMIT.as_secs()),
+    ))
+}
+
+/// Reads `FASTLSP_REQUEST_TIMEOUT_SECS` from the environment of this process.
+pub fn request_timeout_from_env() -> Option<Duration> {
+    parse_request_timeout_secs(std::env::var(REQUEST_TIMEOUT_ENV_VAR).ok().as_deref())
+}
+
+/// Returns the memory limit in bytes for all language servers together from an optional
+/// `FASTLSP_MAX_MEMORY_MB` value. Without a valid one, it is three quarters of the `physical`
+/// memory, or none if that is unknown.
+pub fn parse_max_memory_mb(raw: Option<&str>, physical: Option<u64>) -> Option<u64> {
+    let configured = raw.and_then(|raw| raw.trim().parse::<u64>().ok());
+    match configured {
+        Some(mb) => Some(mb.max(MIN_MAX_MEMORY_MB).saturating_mul(1024 * 1024)),
+        None => physical.map(|bytes| bytes / 4 * 3),
+    }
 }
 
 /// Parses and clamps an optional `FASTLSP_MAX_SERVERS` value. Missing or invalid values stand
@@ -87,22 +130,44 @@ pub struct DaemonConfig {
     pub idle_ttl: Duration,
     /// Memory a language server may use together with its child processes.
     pub max_child_rss_bytes: u64,
+    /// Memory that all language servers may use together with their child processes.
+    pub max_total_rss_bytes: Option<u64>,
+    /// Time after which a request fails, unless the client sets one.
+    pub request_limit: Duration,
     pub log_dir: PathBuf,
     pub wait_limits: WaitLimits,
 }
 
+impl DaemonConfig {
+    /// Silence after which a language server that was asked something counts as hung, even if a
+    /// request still waits for it. This leaves time to repeat the request on a new one.
+    pub fn hang_limit(&self) -> Duration {
+        self.request_limit / 2
+    }
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
+        let cold_start =
+            parse_indexing_timeout_secs(std::env::var(INDEXING_TIMEOUT_ENV_VAR).ok().as_deref());
+        let max_memory = std::env::var(MAX_MEMORY_ENV_VAR).ok();
         Self {
             max_workspaces: parse_max_servers(std::env::var(MAX_SERVERS_ENV_VAR).ok().as_deref()),
             max_open_documents: DEFAULT_MAX_OPEN_DOCUMENTS,
             idle_ttl: resolve_idle_timeout_from_env(),
             max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
+            max_total_rss_bytes: parse_max_memory_mb(
+                max_memory.as_deref(),
+                physical_memory_bytes(),
+            ),
+            request_limit: request_timeout_from_env().unwrap_or_else(|| {
+                cold_start.map_or(DEFAULT_REQUEST_LIMIT, |limit| {
+                    DEFAULT_REQUEST_LIMIT.max(limit + TIME_AFTER_INDEXING)
+                })
+            }),
             log_dir: default_log_dir(),
             wait_limits: WaitLimits {
-                cold_start: parse_indexing_timeout_secs(
-                    std::env::var(INDEXING_TIMEOUT_ENV_VAR).ok().as_deref(),
-                ),
+                cold_start,
                 ..WaitLimits::default()
             },
         }
@@ -138,6 +203,35 @@ mod tests {
                 Some(Duration::from_secs(secs))
             );
         }
+    }
+
+    #[test]
+    fn request_timeout_env_is_optional_and_clamped() {
+        for invalid in [None, Some(""), Some("soon"), Some("-1")] {
+            assert_eq!(parse_request_timeout_secs(invalid), None);
+        }
+        for (raw, limit) in [
+            ("0", Duration::from_secs(1)),
+            (" 45 ", Duration::from_secs(45)),
+            ("9999999", MAX_REQUEST_LIMIT),
+        ] {
+            assert_eq!(parse_request_timeout_secs(Some(raw)), Some(limit));
+        }
+    }
+
+    #[test]
+    fn max_memory_env_defaults_to_a_share_of_the_physical_memory() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        for invalid in [None, Some(""), Some("much"), Some("-1")] {
+            assert_eq!(parse_max_memory_mb(invalid, Some(16 * GB)), Some(12 * GB));
+            assert_eq!(parse_max_memory_mb(invalid, None), None);
+        }
+        assert_eq!(
+            parse_max_memory_mb(Some(" 4096 "), Some(16 * GB)),
+            Some(4 * GB)
+        );
+        assert_eq!(parse_max_memory_mb(Some("0"), None), Some(GB / 4));
+        assert!(physical_memory_bytes() > Some(GB / 4));
     }
 
     #[test]

@@ -1,20 +1,29 @@
 //! Serves a single client connection.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Semaphore};
 use tokio::time::timeout;
 
-use super::DaemonState;
+use super::{lock, DaemonState};
+use crate::error::{DaemonError, FastLspError};
 use crate::ipc::{
     evaluate_handshake, read_frame, write_frame, HandshakeAction, HandshakeRequest, IpcRequest,
+    IpcResponse, CANCEL_METHOD, DAEMON_ERROR_CODE, HANDSHAKE_LIMIT,
 };
 
 /// Maximum number of requests handled at the same time for one client connection.
 const MAX_CONNECTION_REQUESTS: usize = 32;
+
+/// Maximum number of requests accepted from one client connection, including those that wait.
+const MAX_QUEUED_REQUESTS: usize = 1024;
+
+/// Requests of one connection without a response so far, by id, and how to cancel them.
+type Cancellations = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 
 /// Counts a client connection as open until its last response has been written.
 struct ConnectionGuard(Arc<DaemonState>);
@@ -48,10 +57,17 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let guard = Arc::new(ConnectionGuard::new(Arc::clone(&state)));
-    let req: HandshakeRequest = match read_frame(&mut stream).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(err) => {
+    let handshake = timeout(HANDSHAKE_LIMIT, read_frame(&mut stream)).await;
+    let req: HandshakeRequest = match handshake {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) => return,
+        Err(_) => {
+            state
+                .logger
+                .warn("daemon:ipc", "client did not complete the handshake");
+            return;
+        }
+        Ok(Err(err)) => {
             state
                 .logger
                 .warn("daemon:ipc", &format!("handshake read error: {err}"));
@@ -99,10 +115,13 @@ where
     let mut shutdown = state.shutdown_tx.subscribe();
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(AsyncMutex::new(writer));
+    let queue = Arc::new(Semaphore::new(MAX_QUEUED_REQUESTS));
     let permits = Arc::new(Semaphore::new(MAX_CONNECTION_REQUESTS));
+    let cancellations = Cancellations::default();
+    let client_gone = watch::Sender::new(false);
     loop {
         // Leaves further requests in the pipe while the client has too many in flight.
-        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+        let Ok(place) = Arc::clone(&queue).acquire_owned().await else {
             break;
         };
         let request = tokio::select! {
@@ -113,27 +132,132 @@ where
         };
         let request = match request {
             Ok(Some(request)) => request,
-            Ok(None) => break,
+            Ok(None) => {
+                client_gone.send_replace(true);
+                break;
+            }
             Err(err) => {
                 state
                     .logger
                     .warn("daemon:ipc", &format!("request read error: {err}"));
+                client_gone.send_replace(true);
                 break;
             }
         };
+        if request.method == CANCEL_METHOD {
+            // Ids are only looked for among the requests of this connection.
+            let id = request.params["id"].as_u64();
+            if let Some(cancel) = id.and_then(|id| lock(&cancellations).remove(&id)) {
+                let _ = cancel.send(());
+            }
+            continue;
+        }
 
+        let id = request.id;
+        let (cancel, cancelled) = oneshot::channel();
+        lock(&cancellations).insert(id, cancel);
+        let mut client_gone = client_gone.subscribe();
         let state = Arc::clone(&state);
         let writer = Arc::clone(&writer);
         let guard = Arc::clone(&guard);
+        let permits = Arc::clone(&permits);
+        let cancellations = Arc::clone(&cancellations);
         tokio::spawn(async move {
-            let response = state.handle_rpc(request).await;
-            let written = write_frame(&mut *writer.lock().await, &response).await;
-            if let Err(err) = written {
-                state
-                    .logger
-                    .warn("daemon:ipc", &format!("response write error: {err}"));
+            // Dropping the work cancels what it is waiting for. A response, however, is always
+            // written as a whole.
+            let response = tokio::select! {
+                response = state.handle_queued_rpc(request, &permits) => Some(response),
+                Ok(()) = cancelled => {
+                    let reason = FastLspError::from(DaemonError::Cancelled).to_string();
+                    Some(IpcResponse::err(id, DAEMON_ERROR_CODE, reason))
+                }
+                Ok(_) = client_gone.wait_for(|gone| *gone) => None,
+            };
+            lock(&cancellations).remove(&id);
+            if let Some(response) = response {
+                let written = write_frame(&mut *writer.lock().await, &response).await;
+                if let Err(err) = written {
+                    state
+                        .logger
+                        .warn("daemon:ipc", &format!("response write error: {err}"));
+                }
             }
-            drop((permit, writer, guard));
+            drop((place, writer, guard));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::logger::FileLogger;
+    use crate::daemon::server::DaemonConfig;
+    use crate::ipc::{HandshakeResponse, PING_METHOD};
+    use serde_json::json;
+    use tokio::io::{duplex, DuplexStream};
+
+    async fn connect(state: &Arc<DaemonState>) -> DuplexStream {
+        let (mut client, server) = duplex(1024);
+        tokio::spawn(handle_connection(server, Arc::clone(state)));
+        write_frame(&mut client, &HandshakeRequest::current())
+            .await
+            .unwrap();
+        let reply: HandshakeResponse = read_frame(&mut client).await.unwrap().unwrap();
+        assert!(reply.compatible);
+        client
+    }
+
+    async fn send(client: &mut DuplexStream, id: u64, method: &str, params: serde_json::Value) {
+        write_frame(client, &IpcRequest::new(id, method, params))
+            .await
+            .unwrap();
+    }
+
+    async fn receive_error(client: &mut DuplexStream) -> (u64, String) {
+        let response: IpcResponse = read_frame(client).await.unwrap().unwrap();
+        (response.id, response.error.unwrap().message)
+    }
+
+    #[tokio::test]
+    async fn pings_do_not_wait_for_other_requests() {
+        const REQUESTS: u64 = 10 * MAX_CONNECTION_REQUESTS as u64;
+        let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
+        let mut client = connect(&state).await;
+        for id in 0..REQUESTS {
+            send(&mut client, id, "lsp/check", json!({})).await;
+        }
+        send(&mut client, REQUESTS, PING_METHOD, json!({})).await;
+        let mut answered = 0;
+        loop {
+            let response: IpcResponse = read_frame(&mut client).await.unwrap().unwrap();
+            if response.id == REQUESTS {
+                break;
+            }
+            answered += 1;
+        }
+        assert!(answered < REQUESTS / 2, "{answered} requests came first");
+    }
+
+    #[tokio::test]
+    async fn requests_are_only_cancelled_by_their_own_connection() {
+        let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
+        let mut ours = connect(&state).await;
+        let mut theirs = connect(&state).await;
+
+        // Takes a moment before it fails for lack of a file.
+        send(&mut ours, 7, "lsp/check", json!({})).await;
+        send(&mut theirs, 1, CANCEL_METHOD, json!({ "id": 7 })).await;
+        send(&mut theirs, 2, PING_METHOD, json!({})).await;
+        let pong: IpcResponse = read_frame(&mut theirs).await.unwrap().unwrap();
+        assert_eq!((pong.id, pong.error), (2, None));
+        let (id, message) = receive_error(&mut ours).await;
+        assert_eq!(id, 7);
+        assert!(message.contains("missing required parameter"), "{message}");
+
+        send(&mut ours, 8, "lsp/check", json!({})).await;
+        send(&mut ours, 9, CANCEL_METHOD, json!({ "id": 8 })).await;
+        let (id, message) = receive_error(&mut ours).await;
+        assert_eq!(id, 8);
+        assert!(message.contains("cancelled"), "{message}");
     }
 }

@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-A repository can no longer choose which programs run, and neither the daemon nor language servers see the secrets of your shell. [docs/SECURITY.md](docs/SECURITY.md) now names a test for every claim.
+A repository can no longer choose which programs run, and neither the daemon nor language servers see the secrets of your shell. [docs/SECURITY.md](docs/SECURITY.md) now names a test for every claim. The daemon that all of your shells and agents share no longer mixes up their environments, notices every change and replaces language servers that hang.
 
 ### Upgrading
 
@@ -14,11 +14,15 @@ A repository can no longer choose which programs run, and neither the daemon nor
 - If a build script or private registry needs a token from the environment, add the name of the variable to `pass_env`.
 - Entries of `allowlisted_binaries` have to be absolute paths. Relative ones are now an error.
 - Run `fastlsp stop` after changing `config.toml`.
+- If your language servers need more than three quarters of the memory of the machine, set `FASTLSP_MAX_MEMORY_MB`.
 
 ### Added
 
 - `trusted_workspaces` in `config.toml` lists the directories whose own tools may run, and `pass_env` further environment variables for language servers.
 - `fastlsp doctor` names servers of the project that are not run, and mistakes in `config.toml`.
+- `FASTLSP_MAX_MEMORY_MB` limits the memory of all language servers together. The default is three quarters of the physical memory. Unused servers are stopped first, and if that is not enough, the largest one in use.
+- `FASTLSP_REQUEST_TIMEOUT_SECS` sets after how many seconds a call fails, 120 by default. Before, there was no limit for a call as a whole.
+- `fastlsp status --json` contains `max_memory_bytes` and `request_timeout_secs`.
 - Releases attest `SHA256SUMS.txt` as well as the archives, and the workflow verifies all attestations before it publishes a release.
 
 ### Changed
@@ -26,6 +30,19 @@ A repository can no longer choose which programs run, and neither the daemon nor
 - `check` skips files above 16 MiB and links that leave the workspace, and is `partial` then.
 - `impact` and `context` show the location but not the code of references and definitions outside of the workspace.
 - Outside of a git repository, tools are only looked for in the project itself and no longer in the directories above it.
+- Calls get a language server with the toolchain and the toolchain variables of the process that makes them. Before, all used those of the process that had started the daemon or the server. Calls with the same toolchain still share a server.
+- Concurrent calls of a client share one connection to the daemon instead of opening one each.
+- A linked worktree inside of the main checkout is no longer part of a check of the main checkout.
+- The daemon looks at the memory use every 5 seconds instead of every 15.
+
+### Fixed
+
+- On Windows, changes were lost without notice if many files changed at once, and results could then describe old files. Of 3,000 changes in a test, 2,998 went missing.
+- A renamed file was reported to the language server as changed instead of deleted, and files in a directory that was moved into the project or out of it were not reported at all.
+- A language server that hung stayed in use, so that every further call timed out as well. It is now replaced, and so is one that no longer reads its input, for which calls used to wait without end.
+- Cancelled calls, and those of a client that has ended, went on in the language server.
+- `fastlsp stop` and updates made calls of other clients fail. They are now sent again to the next daemon.
+- Edits in a worktree inside of the main checkout were reported to the language server of the main checkout.
 
 ### Security
 

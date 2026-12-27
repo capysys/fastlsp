@@ -429,7 +429,7 @@ impl LspClient {
             return Ok(());
         }
         Err(FastLspError::ServerExited(
-            "process ended while the compiler was running".to_string(),
+            "process ended while the compiler was running".into(),
         ))
     }
 

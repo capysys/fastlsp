@@ -51,6 +51,7 @@ The daemon and all language servers get a short list of variables that programs 
 | For language servers, a variable whose value is a path or a list of paths loses the absolute ones in an untrusted workspace, unless it names a directory of your user or the system, such as `HOME` and `TEMP`. | `code_is_only_loaded_from_trusted_directories`, `single_directories_and_programs_have_to_be_trusted_too` |
 | `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPATH`, `NODE_PATH` and the library paths of Linux and macOS lose relative paths as well. | `code_is_only_loaded_from_trusted_directories` |
 | The same goes for asking `rust-analyzer` for its version, which happens before it is used. | `libraries_of_the_workspace_are_not_loaded` |
+| Variables about toolchains come from the process that calls fastlsp and only reach language servers for calls with the same values. No other call uses such a server. | `servers_get_the_environment_of_their_client`, `servers_get_the_variables_of_the_client_instead_of_the_own_ones` |
 | Your own `pass_env` is the only exception. | `variables_named_by_the_user_are_passed_on` |
 | On Windows, language servers are told not to look for programs in the current directory, which is the project (`NoDefaultCurrentDirectoryInExePath`). | `programs_are_not_searched_in_the_current_directory` (Windows) |
 
@@ -83,6 +84,20 @@ The CLI and the MCP server talk to the daemon over a channel limited to your use
 | On Linux and macOS, it is a Unix socket with mode `0600` in a directory with mode `0700`. | `live_socket_is_never_replaced_and_stale_socket_is` (Linux, macOS), `other_users_have_no_access_to_the_socket_directory` (Linux, macOS) |
 | A second daemon never takes over the socket of a running one. | `live_socket_is_never_replaced_and_stale_socket_is` (Linux, macOS) |
 | A daemon left over from an older version is replaced, and an older client never replaces a newer daemon. | `handshake_detects_protocol_and_binary_version_skew`, `older_client_never_replaces_newer_daemon` |
+
+## Isolation between clients
+
+All shells, editors and agents of your user share one daemon, and calls for the same project share a language server.
+
+| Claim | Proof |
+| --- | --- |
+| Two worktrees of a repository never see the diagnostics of each other, while four clients work on them at the same time. Each worktree has one language server for all clients. | `independent_clients_and_worktrees_do_not_affect_each_other` |
+| Files of a linked worktree inside of the main checkout are neither reported to its language server nor part of its results. | `changes_in_a_nested_worktree_are_not_those_of_the_main_checkout`, `files_of_nested_worktrees_do_not_belong_to_the_workspace` |
+| Calls only share a language server if they find the same language server and toolchain on their `PATH`. Clients of older versions, which get the variables of the daemon, never share one with newer ones. | `clients_only_share_a_server_with_the_same_toolchain`, `clients_that_send_no_environment_have_servers_of_their_own` |
+| A client can only cancel its own requests. | `requests_are_only_cancelled_by_their_own_connection` |
+| A client that goes away or cancels a call does not affect others, and leaves the language server with the right text. | `cancelled_start_is_taken_over_by_the_next_request`, `abandoned_requests_leave_documents_in_sync` |
+| If a client stops the daemon, calls of others are answered by the next one, and not by a language server that is about to end. | `requests_survive_that_another_client_stops_the_daemon`, `unfinished_requests_are_not_answered_by_a_server_that_stops` |
+| A client that gives up early does not end a language server that an older call still waits for, unless it is silent for half of the time a call may take. | `impatient_clients_do_not_end_servers_that_others_wait_for` |
 
 ## Network
 
@@ -135,7 +150,12 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | IPC and LSP messages are capped at 64 MiB. | `framing_round_trip_and_max_frame_rejection`, `content_length_frame_round_trip_and_size_cap` |
 | At most 128 documents per language server stay open, 64 files with diagnostics outside the workspace and 8192 pending file changes are kept. | `least_recently_used_documents_make_room_for_new_ones`, `external_files_are_capped_without_losing_workspace_files`, `pending_changes_are_bounded_and_report_overflow` |
 | At most six language servers stay warm (`FASTLSP_MAX_SERVERS`, up to 64), and idle ones are shut down. Those with requests in progress are kept until these end. | `max_servers_env_parsing_defaults_and_clamps`, `number_of_warm_servers_is_configurable`, `workspace_lru_evicts_idle_entries_after_ttl`, `servers_with_active_requests_are_not_evicted` |
-| A language server that passes the memory limit, including its child processes, is stopped. | `servers_that_need_too_much_memory_are_stopped` |
+| A language server that passes its memory limit, including its child processes, is stopped once it is unused. | `servers_that_need_too_much_memory_are_stopped` |
+| If all language servers together pass three quarters of the physical memory (`FASTLSP_MAX_MEMORY_MB`), they are stopped until they do not, unused ones first. | `unused_servers_make_room_in_memory`, `requests_fail_if_their_server_needs_too_much_memory`, `max_memory_env_defaults_to_a_share_of_the_physical_memory` |
+| Every request ends within its limit, 120 seconds by default (`FASTLSP_REQUEST_TIMEOUT_SECS`). | `requests_fail_within_their_limit`, `request_timeout_env_is_optional_and_clamped` |
+| A language server that hangs or stops reading is replaced. | `hung_servers_are_replaced`, `hung_servers_are_replaced_for_impatient_clients`, `servers_that_stop_reading_are_replaced`, `servers_that_stop_reading_are_replaced_for_impatient_clients` |
+| Work that nobody waits for anymore is cancelled in the language server. | `cancelled_calls_are_cancelled_in_the_language_server`, `requests_of_a_client_that_went_away_are_cancelled` |
+| If file changes are lost, the language server is replaced instead of answering for old files. Files in a directory that is moved away count as deleted. | `changes_are_never_lost_without_notice`, `files_in_directories_that_are_gone_are_deleted`, `deleted_files_do_not_hide_others_that_moved`, `files_in_new_directories_that_are_gone_again_are_deleted`, `files_that_are_gone_before_the_watcher_looks_are_deleted`, `directories_that_were_never_watched_are_unknown` |
 | A language server and its child processes end together. | `servers_end_with_their_helpers_but_without_each_other` |
 | On Windows and Linux, they end even if the daemon is killed. | `windows_servers_do_not_outlive_a_killed_daemon` (Windows), `linux_servers_do_not_outlive_a_killed_daemon` (Linux) |
 
@@ -144,6 +164,7 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 - **What a language server does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. fastlsp only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
 - **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, fastlsp does not start it, but a language server could.
 - **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
+- **Memory between two measurements.** It is measured every five seconds.
 - **Other programs of your user.** They can talk to the daemon, change its configuration, and exchange a file between a check and its use.
 - **Hard links.** They cannot be told from ordinary files.
 - **Network drives with a letter.** You connected them, so they count as local disks.

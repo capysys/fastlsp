@@ -22,14 +22,16 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use self::pool::SessionPool;
+use self::session::ToolchainIds;
 use crate::daemon::logger::FileLogger;
 
 pub use self::config::{
-    parse_idle_timeout_secs, parse_indexing_timeout_secs, parse_max_servers,
-    resolve_idle_timeout_from_env, DaemonConfig, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL,
-    DEFAULT_MAX_CHILD_RSS_BYTES, DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR,
-    INDEXING_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS, MAX_INDEXING_TIMEOUT_SECS, MAX_MAX_SERVERS,
-    MAX_SERVERS_ENV_VAR, MIN_IDLE_TIMEOUT_SECS,
+    parse_idle_timeout_secs, parse_indexing_timeout_secs, parse_max_memory_mb, parse_max_servers,
+    parse_request_timeout_secs, request_timeout_from_env, resolve_idle_timeout_from_env,
+    DaemonConfig, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL, DEFAULT_MAX_CHILD_RSS_BYTES,
+    DEFAULT_MAX_WORKSPACES, DEFAULT_REQUEST_LIMIT, IDLE_TIMEOUT_ENV_VAR, INDEXING_TIMEOUT_ENV_VAR,
+    MAX_IDLE_TIMEOUT_SECS, MAX_INDEXING_TIMEOUT_SECS, MAX_MAX_SERVERS, MAX_MEMORY_ENV_VAR,
+    MAX_REQUEST_LIMIT, MAX_SERVERS_ENV_VAR, MIN_IDLE_TIMEOUT_SECS, REQUEST_TIMEOUT_ENV_VAR,
 };
 pub use self::handlers::ActiveWorkspaceInfo;
 pub use self::lifecycle::run_foreground_daemon;
@@ -42,6 +44,7 @@ pub struct DaemonState {
     started_at: Instant,
     last_activity: Mutex<Instant>,
     pool: Mutex<SessionPool>,
+    toolchains: Mutex<ToolchainIds>,
     shutdown_tx: watch::Sender<bool>,
     connections_accepted: AtomicU64,
     open_connections: watch::Sender<usize>,
@@ -58,6 +61,7 @@ impl DaemonState {
         let now = Instant::now();
         let state = Arc::new(Self {
             pool: Mutex::new(SessionPool::new(config.max_workspaces)),
+            toolchains: Mutex::default(),
             config,
             logger,
             started_at: now,

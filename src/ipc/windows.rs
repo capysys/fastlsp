@@ -1,8 +1,10 @@
 use std::ffi::{c_void, OsString};
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{
@@ -12,6 +14,7 @@ use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use windows_sys::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_MORE_DATA, ERROR_PIPE_BUSY, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -19,6 +22,14 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
@@ -31,14 +42,18 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread,
-    ReleaseMutex, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW, THREAD_SUSPEND_RESUME,
+    CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    OpenThread, ReleaseMutex, ResumeThread, SetEvent, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, STARTUPINFOW, THREAD_SUSPEND_RESUME,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::daemon::logger::FileLogger;
+use crate::daemon::sync::DirectoryChange;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::processes::collect_descendant_pids;
 use crate::ipc::{is_sandbox_permission_error, user_scope_hash};
@@ -405,6 +420,263 @@ impl Drop for ChildJobObject {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Owned handle of a kernel object.
+struct OwnedKernelHandle(HANDLE);
+
+// SAFETY: handles of kernel objects belong to the process and can be used from any thread.
+unsafe impl Send for OwnedKernelHandle {}
+// SAFETY: see above. No method changes the handle.
+unsafe impl Sync for OwnedKernelHandle {}
+
+impl OwnedKernelHandle {
+    /// Takes the result of a function that returns a handle or fails.
+    fn new(handle: HANDLE) -> io::Result<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+
+    fn new_event() -> io::Result<Self> {
+        // SAFETY: creates an unnamed event that is reset by hand, with default security.
+        Self::new(unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) })
+    }
+}
+
+impl Drop for OwnedKernelHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid and only closed here.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Size of each buffer for changes, the most that network drives support.
+const WATCH_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Requests the changes in a directory one after the other.
+struct DirectoryReader {
+    directory: OwnedKernelHandle,
+    completed: OwnedKernelHandle,
+    /// Used by the system while a request is pending, so it must not move.
+    overlapped: Box<OVERLAPPED>,
+    /// One of them receives changes while the other one is evaluated.
+    buffers: [Box<[u32]>; 2],
+    current: usize,
+    is_pending: bool,
+}
+
+impl DirectoryReader {
+    fn open(root: &Path) -> io::Result<Self> {
+        let wide: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let directory = OwnedKernelHandle::new(unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        })?;
+        let buffer = || vec![0u32; WATCH_BUFFER_BYTES / size_of::<u32>()].into_boxed_slice();
+        Ok(Self {
+            directory,
+            completed: OwnedKernelHandle::new_event()?,
+            // SAFETY: a zero-initialized `OVERLAPPED` is valid.
+            overlapped: Box::new(unsafe { zeroed() }),
+            buffers: [buffer(), buffer()],
+            current: 0,
+            is_pending: false,
+        })
+    }
+
+    /// Requests the next changes. The first request also makes the system keep those that happen
+    /// between two requests.
+    fn start(&mut self) -> io::Result<()> {
+        self.overlapped.hEvent = self.completed.0;
+        // SAFETY: the buffer and `overlapped` are on the heap and stay there until the request
+        // has ended, which `drop` waits for. The buffer is aligned to 32 bits as required.
+        let started = unsafe {
+            ReadDirectoryChangesW(
+                self.directory.0,
+                self.buffers[self.current].as_mut_ptr().cast::<c_void>(),
+                WATCH_BUFFER_BYTES as u32,
+                TRUE,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_CREATION,
+                ptr::null_mut(),
+                &mut *self.overlapped,
+                None,
+            )
+        };
+        if started == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.is_pending = true;
+        Ok(())
+    }
+
+    /// Waits for the end of the request and returns how many bytes it has written.
+    fn finish(&mut self) -> io::Result<usize> {
+        let mut written = 0;
+        // SAFETY: `overlapped` belongs to a request for this handle that was started.
+        let ok =
+            unsafe { GetOverlappedResult(self.directory.0, &*self.overlapped, &mut written, TRUE) };
+        self.is_pending = false;
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(written as usize)
+    }
+
+    /// Reports changes until `stop` is set or no more can be read.
+    fn run(
+        mut self,
+        root: &Path,
+        stop: &OwnedKernelHandle,
+        mut on_change: impl FnMut(DirectoryChange),
+    ) {
+        loop {
+            let events = [stop.0, self.completed.0];
+            // SAFETY: both handles are valid for as long as this waits.
+            let signaled = unsafe { WaitForMultipleObjects(2, events.as_ptr(), FALSE, INFINITE) };
+            if signaled != WAIT_OBJECT_0 + 1 {
+                return;
+            }
+            let written = self.finish();
+            let evaluated = self.current;
+            self.current = 1 - self.current;
+            let is_over = written.is_err() || self.start().is_err();
+            // Nothing is written if there were more changes than fit into the buffer.
+            match written {
+                Ok(written) if written > 0 => {
+                    let words = &self.buffers[evaluated][..written.div_ceil(size_of::<u32>())];
+                    parse_directory_changes(root, words, &mut on_change);
+                }
+                _ => on_change(DirectoryChange::Lost),
+            }
+            if is_over {
+                on_change(DirectoryChange::Lost);
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for DirectoryReader {
+    fn drop(&mut self) {
+        if self.is_pending {
+            // SAFETY: cancels the request that `overlapped` belongs to.
+            unsafe {
+                CancelIoEx(self.directory.0, &*self.overlapped);
+            }
+            // The system may write to the buffer until then.
+            let _ = self.finish();
+        }
+    }
+}
+
+/// Reports the entries of a list of `FILE_NOTIFY_INFORMATION`. Each consists of the offset of the
+/// next one, the action, the length of the name in bytes, and the name.
+fn parse_directory_changes(
+    root: &Path,
+    mut words: &[u32],
+    on_change: &mut impl FnMut(DirectoryChange),
+) {
+    while let [next, action, name_bytes, name @ ..] = words {
+        let name: Vec<u16> = name
+            .iter()
+            .flat_map(|word| [*word as u16, (*word >> 16) as u16])
+            .take(*name_bytes as usize / size_of::<u16>())
+            .collect();
+        let path = root.join(OsString::from_wide(&name));
+        match *action {
+            FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME => {
+                on_change(DirectoryChange::Created(path));
+            }
+            FILE_ACTION_MODIFIED => on_change(DirectoryChange::Changed(path)),
+            // Also reported for what was moved out of `root`.
+            FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
+                on_change(DirectoryChange::Gone(path));
+            }
+            _ => {}
+        }
+        let next = *next as usize / size_of::<u32>();
+        if next == 0 {
+            return;
+        }
+        words = words.get(next..).unwrap_or_default();
+    }
+}
+
+/// Reports changes in a directory and everything below it, on a thread of its own.
+///
+/// Windows drops all changes that do not fit into a buffer between two requests. In contrast to
+/// version 7 of the `notify` crate, this says so.
+pub struct DirectoryWatcher {
+    stop: Arc<OwnedKernelHandle>,
+}
+
+impl DirectoryWatcher {
+    /// Once this returns, no change goes unreported.
+    pub fn watch(
+        root: &Path,
+        on_change: impl FnMut(DirectoryChange) + Send + 'static,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(OwnedKernelHandle::new_event()?);
+        let (started, outcome) = std::sync::mpsc::channel();
+        let (root, stopped) = (root.to_path_buf(), Arc::clone(&stop));
+        std::thread::Builder::new()
+            .name("fastlsp-watcher".to_string())
+            // Requests end with the thread that made them, so all of them are made here.
+            .spawn(move || {
+                let reader = DirectoryReader::open(&root).and_then(|mut reader| {
+                    reader.start()?;
+                    Ok(reader)
+                });
+                match reader {
+                    Ok(reader) => {
+                        let _ = started.send(Ok(()));
+                        reader.run(&root, &stopped, on_change);
+                    }
+                    Err(err) => {
+                        let _ = started.send(Err(err));
+                    }
+                }
+            })?;
+        outcome
+            .recv()
+            .map_err(|_| io::Error::other("the watcher thread ended"))??;
+        Ok(Self { stop })
+    }
+}
+
+impl Drop for DirectoryWatcher {
+    fn drop(&mut self) {
+        // SAFETY: the event handle is valid. The thread owns everything else.
+        unsafe {
+            SetEvent(self.stop.0);
+        }
+    }
+}
+
+/// Returns the size of the physical memory in bytes.
+pub fn physical_memory_bytes() -> Option<u64> {
+    // SAFETY: a zero-initialized `MEMORYSTATUSEX` is valid.
+    let mut status: MEMORYSTATUSEX = unsafe { zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is writable and has its size set.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then_some(status.ullTotalPhys)
 }
 
 /// Starts `cmd` in a new job object of its own and without a console window.

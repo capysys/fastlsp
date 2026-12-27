@@ -108,7 +108,9 @@ fn expect_complete_references(workspace: &Workspace, client_path: Option<&Path>,
 
     // Nothing is waited for anymore, and the server is asked just once.
     let started = Instant::now();
-    let result = daemon.expect_ok("lsp/impact", params);
+    let request = daemon.start_from(client_path, "lsp/impact", params);
+    let response = daemon.runtime.block_on(request).expect("request task");
+    let result = response.result.expect("references");
     assert_eq!(reference_count(&result), ALL_REFERENCES);
     assert_eq!(workspace.count("textDocument/references"), 2);
     assert!(started.elapsed() < Duration::from_secs(1));
