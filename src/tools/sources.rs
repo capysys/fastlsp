@@ -11,7 +11,7 @@ use crate::daemon::files::{read_source_text, MAX_FILE_BYTES};
 use crate::daemon::registry::{load_user_config, tool_command};
 use crate::daemon::root::{
     canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_file_on_disk,
-    is_source_in_output, resolve_workspace, Language,
+    is_linked_worktree, is_source_in_output, resolve_workspace, Language,
 };
 use crate::error::FastLspError;
 
@@ -81,7 +81,7 @@ pub struct CheckUnit {
     pub whole_project: bool,
 }
 
-/// Collects all source files below `dir`, leaving out dependencies and build output. Links have to
+/// Collects all source files below `dir`, leaving out dependencies, build output and worktrees. Links have to
 /// stay in `workspace_root`.
 pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
     let mut found = SourceFiles::default();
@@ -120,6 +120,10 @@ pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
                 }
             };
             if is_dir {
+                // Another version of the same files, with servers of its own.
+                if is_linked_worktree(&path) {
+                    continue;
+                }
                 match dir_kind(&path) {
                     DirKind::Ignored => {}
                     DirKind::Output => dirs.push((path, true)),

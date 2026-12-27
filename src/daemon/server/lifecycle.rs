@@ -8,13 +8,17 @@ use tokio::time::{interval, sleep};
 
 use super::connection::handle_connection;
 use super::pool::retire_sessions;
-use super::session::WorkspaceSession;
-use super::{lock, DaemonConfig, DaemonState};
+use super::session::{SessionKey, WorkspaceSession};
+use super::{lock, DaemonConfig, DaemonState, MAX_MEMORY_ENV_VAR};
 use crate::daemon::logger::FileLogger;
-use crate::daemon::root::WorkspaceKey;
-use crate::error::Result;
+use crate::error::{Result, ServerExit};
 use crate::ipc::ipc_endpoint_display;
 use crate::ipc::processes::ProcessTable;
+
+/// How often the limits are enforced. Memory may grow by gigabytes within a minute.
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+
+const MB: u64 = 1024 * 1024;
 
 /// Time granted to open connections to deliver their last responses on shutdown.
 const CONNECTION_DRAIN_LIMIT: Duration = Duration::from_secs(1);
@@ -23,7 +27,7 @@ impl DaemonState {
     /// Enforces the limits for idle time, number and memory of the language servers.
     pub async fn run_watchdog_tick(&self) {
         let now = Instant::now();
-        let mut evicted: Vec<(WorkspaceKey, Arc<WorkspaceSession>, String)> = Vec::new();
+        let mut evicted: Vec<(SessionKey, Arc<WorkspaceSession>, String)> = Vec::new();
 
         let sessions = {
             let mut pool = lock(&self.pool);
@@ -43,13 +47,19 @@ impl DaemonState {
             for (key, session) in pool.take_dead() {
                 evicted.push((key, session, "language server exited".to_string()));
             }
-            pool.ready()
+            // Least recently used first, which also decides who has to go for lack of memory.
+            let order = pool.lru.oldest_first();
+            let mut ready = pool.ready();
+            ready.sort_by_key(|(key, _)| order.iter().position(|other| other == key));
+            ready
         };
 
         // 4. Memory of each server including its child processes. One that is in use is left
         // alone until a later tick.
         let memory = measure_memory(&sessions).await;
+        let mut remaining = Vec::new();
         for ((key, session), rss) in sessions.into_iter().zip(memory) {
+            // Unknown for a server that has just ended.
             let Some(rss) = rss else {
                 continue;
             };
@@ -57,14 +67,19 @@ impl DaemonState {
                 let reason = format!(
                     "memory of the processes below PID {} ({} MB) exceeded limit ({} MB)",
                     session.client.processes().root(),
-                    rss / (1024 * 1024),
-                    self.config.max_child_rss_bytes / (1024 * 1024)
+                    rss / MB,
+                    self.config.max_child_rss_bytes / MB
                 );
                 evicted.push((key, session, reason));
+            } else {
+                remaining.push((key, session, rss));
             }
         }
 
-        // 5. Shutdown daemon itself if completely idle for TTL with zero active sessions.
+        // 5. Memory of all servers together.
+        self.enforce_total_memory(remaining, &mut evicted);
+
+        // 6. Shutdown daemon itself if completely idle for TTL with zero active sessions.
         let idle_for = now.saturating_duration_since(*lock(&self.last_activity));
         if idle_for >= self.config.idle_ttl && lock(&self.pool).slots.is_empty() {
             self.logger
@@ -84,12 +99,57 @@ impl DaemonState {
             retire_sessions([session]);
         }
     }
+
+    /// Stops servers until the rest of them stays below the limit for all together. `sessions`
+    /// are the running ones and their memory, starting with the least recently used one.
+    fn enforce_total_memory(
+        &self,
+        sessions: Vec<(SessionKey, Arc<WorkspaceSession>, u64)>,
+        evicted: &mut Vec<(SessionKey, Arc<WorkspaceSession>, String)>,
+    ) {
+        let Some(limit) = self.config.max_total_rss_bytes else {
+            return;
+        };
+        let total: u64 = sessions.iter().map(|(_, _, rss)| rss).sum();
+        let mut left = total;
+        let mut in_use = Vec::new();
+        for (key, session, rss) in sessions {
+            if left <= limit {
+                return;
+            }
+            if self.remove_unused_session(&key, &session) {
+                left -= rss;
+                let reason = format!(
+                    "all language servers together use {} MB, the limit is {} MB",
+                    total / MB,
+                    limit / MB
+                );
+                evicted.push((key, session, reason));
+            } else {
+                in_use.push((session, rss));
+            }
+        }
+        // Better a failed request than a system without memory. Repeating it would not help.
+        in_use.sort_by_key(|(_, rss)| std::cmp::Reverse(*rss));
+        for (session, rss) in in_use {
+            if left <= limit {
+                return;
+            }
+            left -= rss;
+            session.client.abort(ServerExit::enforced(format!(
+                "stopped because the language servers in use need {} MB, more than the limit of \
+                 {} MB ({MAX_MEMORY_ENV_VAR})",
+                (left + rss) / MB,
+                limit / MB
+            )));
+        }
+    }
 }
 
 /// Returns the memory used by the language server of each session including all of its child
 /// processes, or `None` where it is not known.
 pub(super) async fn measure_memory(
-    sessions: &[(WorkspaceKey, Arc<WorkspaceSession>)],
+    sessions: &[(SessionKey, Arc<WorkspaceSession>)],
 ) -> Vec<Option<u64>> {
     if sessions.is_empty() {
         return Vec::new();
@@ -131,7 +191,7 @@ pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
     let watchdog_state = Arc::clone(&state);
     let mut watchdog_shutdown = shutdown_rx.clone();
     let watchdog_handle = tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(15));
+        let mut ticker = interval(WATCHDOG_INTERVAL);
         loop {
             tokio::select! {
                 _ = ticker.tick() => {

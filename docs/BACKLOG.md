@@ -15,6 +15,15 @@ Ideas that came up while fixing false cleans for 0.7.2 and were left out on purp
 - **Cargo workspaces with members outside of the workspace directory.** Files there count as external, and only a limited number of external files is kept.
 - **A short socket path by itself.** Where `$XDG_RUNTIME_DIR` or the home directory is too long for a Unix socket, a directory below `/tmp` would do, if both sides check that it belongs to the user.
 
+Left out while making the shared daemon solid for 0.8.0:
+
+- **A memory limit enforced by the operating system.** Job objects on Windows and control groups on Linux could hold servers below a limit between two measurements. macOS has nothing like it.
+- **Results of the compiler before it is stopped for its memory.** A request that fails because of the memory limit could return what is known so far as `partial`.
+- **A wait for the file watcher in `impact` and `context`.** `check` waits 20 ms for reports of edits made just before the call. A test with 20 edits did not find any that `impact` missed on Windows, but the time is not guaranteed.
+- **Fairness between clients.** Each connection is limited to 32 requests at a time, but nothing keeps one client from occupying a language server that others need.
+- **Newer versions of `notify`.** A release that reports lost changes on Windows could replace `DirectoryWatcher`, once the minimum Rust version allows for it.
+- **Progress for long calls.** MCP clients could be told that a server is still loading instead of waiting without a sign of life.
+
 Left out while closing security holes for 0.8.0:
 
 - **Packages of an untrusted Python environment.** Pyright could read them through `extraPaths` without starting the interpreter, so that fewer checks are `partial`.

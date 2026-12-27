@@ -322,6 +322,20 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Returns the size of the physical memory in bytes.
+#[allow(unsafe_code, reason = "sysconf has no safe equivalent in std")]
+pub fn physical_memory_bytes() -> Option<u64> {
+    // SAFETY: only reads two system constants.
+    let (pages, page_size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let (pages, page_size) = (u64::try_from(pages).ok()?, u64::try_from(page_size).ok()?);
+    pages.checked_mul(page_size)
+}
+
 /// Returns the output of `ps`, or `None` if it fails. What a failed run printed until then may
 /// be incomplete.
 #[cfg(not(target_os = "linux"))]

@@ -39,7 +39,7 @@ All boxes labeled `fastlsp`, the CLI and the daemon are the same executable with
 `fastlsp impact src/a.ts foo` runs through these steps:
 
 1. `src/tools/impact.rs` resolves the path and rejects it if it leaves the workspace.
-2. `src/daemon/client.rs` connects to the daemon, starts it if necessary and sends `lsp/impact` with the client's `PATH`.
+2. `src/daemon/client.rs` connects to the daemon, starts it if necessary and sends `lsp/impact` with the client's `PATH` and toolchain variables.
 3. `src/daemon/server/documents.rs` confines the path again, to the workspace that every request has to name, finds the project and gets a session from the pool. It then forwards file changes and brings the document up to date with the disk.
 4. `src/daemon/server/handlers.rs` locates the symbol and requests its references, repeating this if the project was still loading.
 5. `src/tools/impact.rs` ranks, filters and shortens the result, and formats it as text.
@@ -50,7 +50,7 @@ The daemon returns data. Everything about presentation, such as ranking, limits 
 
 ## Daemon lifecycle
 
-**Start.** There is no service to install. If a tool cannot connect, `ensure_daemon_started` takes a per-user startup lock (`flock` on Unix, a named mutex on Windows), checks again, and starts `fastlsp daemon --foreground` detached. It then waits up to about two seconds for the daemon to answer.
+**Start.** There is no service to install. If a tool cannot connect, `start_daemon` in `src/daemon/client.rs` takes a per-user startup lock (`flock` on Unix, a named mutex on Windows), checks again, and starts `fastlsp daemon --foreground` detached. It then waits up to 15 seconds for the daemon to answer, and starts it again every two seconds, because a daemon that is still shutting down keeps the channel to itself. A daemon that accepts a connection but does not complete the handshake within ten seconds is reported as an error and not replaced.
 
 **Versions.** Every connection starts with a handshake (`evaluate_handshake` in `src/ipc/mod.rs`):
 
@@ -62,17 +62,18 @@ The daemon returns data. Everything about presentation, such as ranking, limits 
 
 An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 
-**Watchdog.** Every 15 seconds, `src/daemon/server/lifecycle.rs`
+**Watchdog.** Every five seconds, `src/daemon/server/lifecycle.rs`
 
 - shuts down sessions that were idle for 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`),
 - removes sessions whose server has exited,
 - stops servers that use more than 2 GiB of memory together with their child processes, once no request uses them,
+- stops servers while all of them together use more than three quarters of the physical memory (`FASTLSP_MAX_MEMORY_MB`): first unused ones, starting with the least recently used, and then those with requests, starting with the largest,
 - stops the least recently used sessions above the limit that were in use before, and
 - stops the daemon itself once it is idle for the same time and has no sessions left.
 
 **Process trees.** The process fastlsp starts is often only a launcher: `pyright-langserver.exe` from pip starts Python, which starts Node.js. `src/ipc/processes.rs` therefore treats each server as a tree that is measured and ended as a whole, and independently of the other servers. On Windows, the tree is a job object of its own, which the process joins before it runs its first instruction. On Unix, it is a process group. A task in `src/lsp/client.rs` owns the process and ends the rest of the tree when it exits. Unix processes get `SIGTERM` first, and `SIGKILL` if any of the group is left after 300 ms.
 
-**End.** On `fastlsp stop`, Ctrl-C, or `SIGTERM` and `SIGHUP` on Unix, the daemon shuts down its servers and gives open connections one second to deliver their last responses. If it is killed instead, the job objects end the servers on Windows and `PR_SET_PDEATHSIG` on Linux. macOS has no equivalent, so servers there depend on noticing that their input was closed.
+**End.** On `fastlsp stop`, Ctrl-C, or `SIGTERM` and `SIGHUP` on Unix, the daemon shuts down its servers and gives open connections one second to deliver their last responses. Requests that fail because of that get an error code of their own (`DAEMON_STOPPING_CODE`), and clients send them again to the next daemon. If it is killed instead, the job objects end the servers on Windows and `PR_SET_PDEATHSIG` on Linux. macOS has no equivalent, so servers there depend on noticing that their input was closed.
 
 **Fallback.** If a sandbox denies access to the channel, the request runs on a daemon state inside the calling process. One CLI command then pays for a cold start every time, while `fastlsp mcp` keeps that state for as long as it runs.
 
@@ -84,15 +85,25 @@ An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 | Channel | Unix domain socket `fastlsp.sock` in `$XDG_RUNTIME_DIR/fastlsp` or `~/.cache/fastlsp` | Named pipe `\\.\pipe\fastlsp-<user-hash>` |
 | Access | Socket `0600`, directory `0700` | Access list with only the user's SID, remote clients rejected |
 
-A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/context`, `lsp/outline`, `daemon/status` and `daemon/shutdown`.
+A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/context`, `lsp/outline`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
 
-A connection carries up to 32 requests at a time. Responses are sent as they finish and matched by `id`. The CLI opens one connection per command. The MCP server keeps one open and reconnects when the daemon was replaced.
+A client uses one connection for all of its requests, including concurrent ones. The CLI opens it for a command, and the MCP server keeps it until the daemon is replaced. The daemon works on up to 32 requests of a connection at a time and holds up to 1,024. Responses are sent as they finish and matched by `id`.
+
+**Cancellation.** If a caller gives up, the client sends `daemon/cancel` with the `id` of the request. The daemon only looks for it among the requests of the same connection. When a connection ends, all of its requests are cancelled. Either way, the language server receives `$/cancelRequest` for what it is still working on. Two things go on: a start of a language server, which the next request takes over, and bringing documents up to date, because a message that was only half accounted for would leave the server with another text than fastlsp thinks.
+
+**Deadlines.** The daemon answers every request within 120 seconds (`FASTLSP_REQUEST_TIMEOUT_SECS`), if need be with an error. The client asks every 30 seconds with `daemon/ping` whether the daemon is still working, and gives up if there is no answer within ten.
 
 ## Sessions and server discovery
 
-A session is one running language server. Its key (`WorkspaceKey` in `src/daemon/root.rs`) consists of the nearest project manifest, the git worktree and the language, with TypeScript and JavaScript sharing one. The packages of a monorepo and the worktrees of a repository get separate servers.
+A session is one running language server. Its key (`SessionKey` in `src/daemon/server/session.rs`) consists of the nearest project manifest, the git worktree, the language, with TypeScript and JavaScript sharing one, and the toolchain of the client. The packages of a monorepo and the worktrees of a repository get separate servers.
 
-`src/daemon/server/pool.rs` keeps at most six sessions (`FASTLSP_MAX_SERVERS`) and evicts the least recently used one. Every request holds a lease on its session, and a session with leases is never evicted, so there can be more than six for a while. Concurrent requests for the same new workspace share one start, and a slow start does not hold up other workspaces. A session is replaced when its server exits, the git branch or a `tsconfig.json` changes, or more files changed than can be reported one by one. A request that fails because the server died is repeated once on a new session.
+The toolchain is a hash (`toolchain_id` in `src/daemon/registry.rs`) of the language servers and programs such as `python`, `node` and `cargo` that the `PATH` of the client leads to, and of the variables that decide what a server reports, such as `VIRTUAL_ENV` and `RUSTFLAGS`. Two clients that only differ in other ways share a server. It is computed again after a minute.
+
+A linked worktree may be inside of the main checkout. Its files belong to its own sessions only: the watcher, checks of a directory and the stored diagnostics of the main checkout leave them out.
+
+`src/daemon/server/pool.rs` keeps at most six sessions (`FASTLSP_MAX_SERVERS`) and evicts the least recently used one. Every request holds a lease on its session, and a session with leases is never evicted, so there can be more than six for a while. Concurrent requests for the same new workspace share one start, and a slow start does not hold up other workspaces. A session is replaced when its server exits, the git branch or a `tsconfig.json` changes, or it is not known which files changed. A request that fails because the server died is repeated once on a new session, unless it was stopped for its use of memory.
+
+**Hung servers.** After a request that timed out or was abandoned after five seconds or more, and after a check that is not complete, `src/lsp/client.rs` sends the server a request that it has to reject. If the server says nothing at all for half of the time that a request may take, 60 seconds by default, it is ended, and so is a server that does not read a message for that long. A server that is merely busy has that much time, because Pyright does not answer while it analyzes a large file. Messages to a server are written by a task of their own, so an abandoned request never leaves half a message behind.
 
 `resolve_server` in `src/daemon/registry.rs` chooses the server. Configuration is optional and comes first:
 
@@ -129,7 +140,7 @@ Most servers answer while they are still loading, from whatever they know by the
 
 Pyright and BasedPyright need more care. They analyze in slices, and after each one they publish diagnostics for every changed file. For files whose turn has not come yet, these are the old diagnostics under the new version. Only then do they announce by progress that they are not done. After such a report, `check` sends a request that no server knows. The error in return proves that an announcement would have arrived by now. If there is one, `check` waits for the end of the analysis.
 
-Files are always read from disk. `src/daemon/sync.rs` compares the content of the requested file and of all other open documents with what the server has, because an edit can keep the size and the modification time. A file watcher reports changes of files that are not open. `tsserver` does not listen to these reports and has its own watchers, which on macOS ignore a change that keeps the modification time, so it is asked to read changed files again. For configuration files, it only has those watchers. It may cache an unfinished version of a file that `tsconfig.json` extends for as long as it runs, so an edited `tsconfig.json` or `jsconfig.json` restarts it. After an edit of another JSON file, `check` waits until half a second has passed, because `tsserver` gives no sign of having noticed. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`. At most 128 documents stay open per server.
+Files are always read from disk. `src/daemon/sync.rs` compares the content of the requested file and of all other open documents with what the server has, because an edit can keep the size and the modification time. A file watcher reports changes of files that are not open. If the operating system drops some of them, or a directory disappears without its files being named, the server is replaced, because nobody knows what it missed. On Windows, `DirectoryWatcher` in `src/ipc/windows.rs` does this, because version 7 of the `notify` crate ignores dropped changes there. `tsserver` does not listen to these reports and has its own watchers, which on macOS ignore a change that keeps the modification time, so it is asked to read changed files again. For configuration files, it only has those watchers. It may cache an unfinished version of a file that `tsconfig.json` extends for as long as it runs, so an edited `tsconfig.json` or `jsconfig.json` restarts it. After an edit of another JSON file, `check` waits until half a second has passed, because `tsserver` gives no sign of having noticed. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`. At most 128 documents stay open per server.
 
 ## Symbol lookup and impact
 
@@ -167,6 +178,7 @@ The numbers come from a ledger in the user's data directory. `src/stats/storage.
 
 - Accuracy, language support and memory use are those of the language server.
 - The first call in a project is as slow as the server's own start.
-- The memory limit applies to each language server. There is none for all of them together.
+- Memory is measured every five seconds. A server that grows faster than that can exceed the limits for a moment.
+- A client whose toolchain or variables differ from those of others needs a language server of its own for the same project.
 - The daemon serves a single user. There is no remote mode.
 - All tools are read-only.

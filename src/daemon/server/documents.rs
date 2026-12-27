@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::session::SessionLease;
+use super::session::{ClientContext, SessionLease};
 use super::{lock, DaemonState};
 use crate::daemon::files::read_source_text;
 use crate::daemon::root::{
@@ -41,7 +41,7 @@ impl DaemonState {
         &self,
         file_path: &Path,
         workspace_root: &Path,
-        client_path: Option<&str>,
+        client: &ClientContext,
     ) -> Result<SyncedDocument> {
         let canonical_file = match confine_path_to_workspace(file_path, workspace_root) {
             Err(err @ FastLspError::FileNotFound(_)) => {
@@ -51,16 +51,17 @@ impl DaemonState {
             }
             other => other?,
         };
-        let key = resolve_workspace(&canonical_file)?;
-        if !is_path_within_root(&canonical_file, &key.manifest_root) {
+        let workspace = resolve_workspace(&canonical_file)?;
+        if !is_path_within_root(&canonical_file, &workspace.manifest_root) {
             return Err(FastLspError::SecurityPolicy(format!(
                 "path '{}' resolves outside resolved workspace manifest root '{}'",
                 file_path.display(),
-                key.manifest_root.display()
+                workspace.manifest_root.display()
             )));
         }
 
-        let session = self.acquire_session(&key, client_path).await?;
+        let key = self.session_key(workspace, client).await?;
+        let session = self.acquire_session(&key, client).await?;
         let client = &session.client;
 
         let mut documents = session.documents.lock().await;

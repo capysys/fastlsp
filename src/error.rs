@@ -76,9 +76,9 @@ pub enum FastLspError {
     #[error("LSP server error ({code}): {message}")]
     LspRpc { code: i64, message: String },
 
-    /// The language server process is gone; the request may succeed on a fresh session.
+    /// The language server process is gone or about to be.
     #[error("language server exited: {0}")]
-    ServerExited(String),
+    ServerExited(ServerExit),
 
     #[error("operation timed out: {0}")]
     Timeout(String),
@@ -100,6 +100,39 @@ pub enum FastLspError {
 
     #[error("{0}")]
     Update(String),
+}
+
+/// Why a language server is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerExit {
+    reason: String,
+    /// The request may succeed on a fresh session.
+    pub is_retryable: bool,
+}
+
+impl ServerExit {
+    /// The server was stopped on purpose, and would be again if the request were repeated.
+    pub fn enforced(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            is_retryable: false,
+        }
+    }
+}
+
+impl<T: Into<String>> From<T> for ServerExit {
+    fn from(reason: T) -> Self {
+        Self {
+            reason: reason.into(),
+            is_retryable: true,
+        }
+    }
+}
+
+impl std::fmt::Display for ServerExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 fn describe_ignored(server: Option<&Path>) -> String {
@@ -142,9 +175,6 @@ pub enum DaemonError {
     #[error("protocol error: background task failed: {0}")]
     BackgroundTask(#[from] tokio::task::JoinError),
 
-    #[error("protocol error: daemon answered request {received} instead of {expected}")]
-    ResponseMismatch { expected: u64, received: u64 },
-
     #[error("daemon unavailable: the daemon is shutting down")]
     ShuttingDown,
 
@@ -168,6 +198,12 @@ pub enum DaemonError {
 
     #[error("daemon unavailable: named pipe '{0}' remained busy")]
     PipeBusy(String),
+
+    #[error("daemon unavailable: the running fastlsp daemon does not respond, end its process and try again")]
+    Unresponsive,
+
+    #[error("protocol error: the request was cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, FastLspError>;

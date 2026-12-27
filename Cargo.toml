@@ -34,7 +34,6 @@ exclude = [
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-notify = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -64,6 +63,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
@@ -72,6 +72,8 @@ object = { version = "0.36.7", default-features = false, features = ["write_std"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Its Windows backend loses changes without notice, see `DirectoryWatcher`.
+notify = "7"
 
 [dev-dependencies]
 tempfile = "3"
@@ -92,6 +94,10 @@ harness = false
 
 [[test]]
 name = "phase4_check_status"
+harness = false
+
+[[test]]
+name = "phase5_shared_daemon"
 harness = false
 
 [[test]]

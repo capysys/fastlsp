@@ -19,7 +19,7 @@ fastlsp is one Rust binary that keeps language servers running between calls. It
 | `src/daemon/root.rs` | Languages, project roots, path confinement |
 | `src/daemon/files.rs` | Reading files of a workspace, with a size limit |
 | `src/daemon/sync.rs` | Open documents and file watching |
-| `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes (`windows.rs`), process trees (`processes.rs`) |
+| `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes and file watching (`windows.rs`), process trees (`processes.rs`) |
 | `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), Rust compiler runs (`compiler.rs`), symbol lookup (`fuzzy.rs`) |
 | `src/stats/`, `src/ui/`, `src/bench/` | Local statistics, dashboard, `fastlsp bench` |
 | `src/install/`, `src/update.rs` | MCP client setup, self-update |

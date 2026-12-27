@@ -440,7 +440,7 @@ impl LspClient {
             }
             if !self.is_alive() {
                 return Err(FastLspError::ServerExited(
-                    "process ended while loading the project".to_string(),
+                    "process ended while loading the project".into(),
                 ));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());

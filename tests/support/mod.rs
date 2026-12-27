@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, ExitCode, Output, Stdio};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,7 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
         previous = arg;
     }
     let _installation = install_servers();
+    launch_once();
     let running: Vec<_> = tests
         .iter()
         .filter(|(name, _)| filter.is_none_or(|f| name.contains(f.as_str())))
@@ -122,6 +123,16 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     }
     println!("\ntest result: ok. 0 failed\n");
     ExitCode::SUCCESS
+}
+
+/// Virus scanners may hold up the first start of a new program for many seconds, which would count
+/// as time that a server takes.
+fn launch_once() {
+    let this = std::env::current_exe().expect("test binary path");
+    for program in [this.as_path(), Path::new(env!("CARGO_BIN_EXE_fastlsp"))] {
+        let output = Command::new(program).arg("--version").output();
+        assert!(output.expect("launch").status.success());
+    }
 }
 
 /// The environment of this process, one variable per line.
@@ -187,7 +198,7 @@ pub fn install_server(bin: &Path, name: &str, trace: Option<&Path>) -> PathBuf {
 /// Temporary project whose language server is this test binary.
 pub struct Workspace {
     /// Contains the workspace and, next to it, whatever must not be a part of it.
-    dir: TempDir,
+    dir: Arc<TempDir>,
     root: PathBuf,
 }
 
@@ -225,12 +236,33 @@ impl Workspace {
     fn empty(behavior: &str) -> Self {
         let dir = TempDir::new().expect("create workspace");
         let root = dir.path().join("workspace");
-        fs::create_dir(&root).expect("create root");
+        Self::at(Arc::new(dir), &root, behavior)
+    }
+
+    fn at(dir: Arc<TempDir>, root: &Path, behavior: &str) -> Self {
+        fs::create_dir_all(root).expect("create root");
         let root = fs::canonicalize(root).expect("canonicalize workspace");
         let workspace = Self { dir, root };
         fs::create_dir_all(fake_server::state_dir(workspace.root())).expect("create state dir");
         workspace.set_state("behavior", behavior);
         workspace
+    }
+
+    /// Turns this TypeScript project into a git repository, and adds a linked worktree of it at
+    /// `path`, like `git worktree add` does.
+    pub fn add_worktree(&self, path: &Path, behavior: &str) -> Self {
+        let name = path.file_name().expect("worktree name");
+        let git_dir = self.root().join(".git");
+        let linked = git_dir.join("worktrees").join(name);
+        fs::create_dir_all(&linked).expect("create git dir");
+        for dir in [&git_dir, &linked] {
+            fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        }
+        let worktree = Self::at(Arc::clone(&self.dir), path, behavior);
+        worktree.write(".git", &format!("gitdir: {}\n", display_path(&linked)));
+        worktree.write("tsconfig.json", "{}\n");
+        worktree.write("fastlsp.toml", "[servers.typescript]\npreset = \"vtsls\"\n");
+        worktree
     }
 
     /// Returns a path next to the workspace.
@@ -358,10 +390,8 @@ impl Daemon {
     ) -> tokio::task::JoinHandle<IpcResponse> {
         let state = Arc::clone(&self.state);
         let request = IpcRequest {
-            id: 1,
-            method: method.to_string(),
-            params,
             client_path: client_path.map(|path| path.display().to_string()),
+            ..IpcRequest::new(1, method, params)
         };
         self.runtime
             .spawn(async move { state.handle_rpc(request).await })
@@ -388,7 +418,7 @@ impl Daemon {
         serde_json::from_value(result).expect("diagnostics summary")
     }
 
-    /// What a daemon does every 15 seconds.
+    /// What a daemon does every 5 seconds.
     pub fn enforce_limits(&self) {
         self.runtime.block_on(self.state.run_watchdog_tick());
     }
@@ -513,6 +543,69 @@ impl Cli {
 impl Drop for Cli {
     fn drop(&mut self) {
         let _ = self.command(&["stop"]).output();
+    }
+}
+
+/// `fastlsp mcp` child process driven over its standard streams.
+pub struct Mcp {
+    child: std::process::Child,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: BufReader<ChildStdout>,
+}
+
+impl Mcp {
+    pub fn start(cli: &Cli) -> Self {
+        Self::start_with(cli.command(&["mcp"]))
+    }
+
+    /// Runs `command`, which may have another directory or environment than those of its `Cli`.
+    pub fn start_with(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn fastlsp mcp");
+        Self {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().expect("stdout")),
+            child,
+        }
+    }
+
+    pub fn send(&mut self, mut message: Value) {
+        message["jsonrpc"] = json!("2.0");
+        let stdin = self.stdin.as_mut().expect("open stdin");
+        writeln!(stdin, "{message}").expect("send message");
+    }
+
+    pub fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read response");
+        serde_json::from_str(&line).expect("JSON response")
+    }
+
+    /// Calls a tool and returns without waiting for the answer.
+    pub fn call(&mut self, id: &str, tool: &str, arguments: Value) {
+        self.send(json!({
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        }));
+    }
+
+    pub fn expect_check(&mut self, diagnostic: &str) {
+        self.send(json!({
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "check", "arguments": { "path": "main.ts" } }
+        }));
+        let response = self.receive();
+        let text = response["result"]["content"][0]["text"].to_string();
+        assert!(text.contains(diagnostic), "{response}");
+    }
+
+    pub fn finish(mut self) {
+        drop(self.stdin);
+        assert!(self.child.wait().expect("wait for mcp").success());
     }
 }
 
@@ -751,6 +844,11 @@ pub mod fake_server {
                     };
                     notify("experimental/serverStatus", status);
                 }
+                // Leaves whatever comes next in the pipe.
+                "initialized" if self.behavior == "stops-reading" && self.instance == 1 => {
+                    hang();
+                }
+                "initialized" if self.behavior == "reads-late" => self.await_signal("go-on"),
                 "initialized" => self.start_loading(),
                 "rust-analyzer/runFlycheck" => self.run_compiler(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
@@ -868,6 +966,13 @@ pub mod fake_server {
                     }
                     respond(id, json!([]));
                 }
+                "textDocument/documentSymbol"
+                    if self.behavior == "hangs-once" && self.instance == 1 =>
+                {
+                    hang();
+                }
+                // Goes on with other messages.
+                "textDocument/documentSymbol" if self.behavior == "ignores-symbols" => {}
                 "textDocument/documentSymbol" if self.behavior == "slow-symbols" => {
                     self.await_signal("finish-symbols");
                     respond(id, json!([]));
@@ -1111,6 +1216,11 @@ pub mod fake_server {
                 ),
             }
         }
+    }
+
+    /// Runs without doing anything, like a server in a deadlock.
+    fn hang() {
+        std::thread::sleep(Duration::from_secs(300));
     }
 
     fn progress(kind: &str) {

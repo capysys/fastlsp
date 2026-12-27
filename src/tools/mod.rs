@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::daemon::client::{send_daemon_request, PersistentConnection};
+use crate::daemon::client::{execute_in_process_fallback, PersistentConnection};
 use crate::daemon::files::{read_source_text, read_text_within};
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::root::{confine_path_in_workspace, resolve_workspace_root};
@@ -54,8 +54,10 @@ fn is_indexing(response: &Value) -> bool {
 /// `PermissionDenied`, a long-lived `ToolBackend::persistent()` instance switches
 /// seamlessly to a warm single-workspace in-process `DaemonState`.
 pub struct ToolBackend {
-    /// Connection reused across requests, or `None` for one-shot commands.
-    connection: Option<PersistentConnection>,
+    /// Connection reused across requests, including concurrent ones.
+    connection: PersistentConnection,
+    /// Whether to keep servers for later requests if a sandbox denies access to the daemon.
+    is_long_lived: bool,
     logger: FileLogger,
     in_process: AsyncMutex<Option<Arc<DaemonState>>>,
 }
@@ -65,7 +67,8 @@ impl ToolBackend {
     /// sandbox fallback on `PermissionDenied`).
     pub fn cli() -> Self {
         Self {
-            connection: None,
+            connection: PersistentConnection::default(),
+            is_long_lived: false,
             logger: FileLogger::new(default_log_dir()),
             in_process: AsyncMutex::new(None),
         }
@@ -76,7 +79,8 @@ impl ToolBackend {
     /// sandbox-restricted.
     pub fn persistent(logger: FileLogger) -> Self {
         Self {
-            connection: Some(PersistentConnection::default()),
+            connection: PersistentConnection::default(),
+            is_long_lived: true,
             logger,
             in_process: AsyncMutex::new(None),
         }
@@ -84,17 +88,20 @@ impl ToolBackend {
 
     /// Sends an RPC request to the daemon or the active in-process sandbox session.
     pub async fn request(&self, method: &str, params: Value, auto_start: bool) -> Result<Value> {
-        let Some(connection) = &self.connection else {
-            return send_daemon_request(method, params, auto_start).await;
-        };
-
         // If already in sandbox fallback mode, reuse the warm single-workspace session directly.
         if let Some(state) = self.in_process.lock().await.clone() {
             return Self::dispatch_in_process(&state, method, params).await;
         }
 
-        match connection.request(method, params.clone(), auto_start).await {
+        match self
+            .connection
+            .request(method, params.clone(), auto_start)
+            .await
+        {
             Ok(val) => Ok(val),
+            Err(FastLspError::SandboxFallback(_)) if !self.is_long_lived => {
+                execute_in_process_fallback(method, params).await
+            }
             Err(FastLspError::SandboxFallback(reason)) => {
                 self.logger.warn(
                     "tools:sandbox",
@@ -136,14 +143,7 @@ impl ToolBackend {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        let resp = state
-            .handle_rpc(IpcRequest {
-                id: 1,
-                method: method.to_string(),
-                params,
-                client_path: None,
-            })
-            .await;
+        let resp = state.handle_rpc(IpcRequest::new(1, method, params)).await;
         if let Some(err) = resp.error {
             return Err(FastLspError::DaemonRpc {
                 code: err.code,

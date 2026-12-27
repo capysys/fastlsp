@@ -5,8 +5,8 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{ChildStdin, ChildStdout, ExitCode};
+use std::io::Read;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fastlsp::daemon::server::DaemonConfig;
@@ -14,7 +14,7 @@ use fastlsp::ipc::{
     read_frame, write_frame, HandshakeRequest, HandshakeResponse, IpcRequest, IpcResponse,
 };
 use serde_json::{json, Value};
-use support::{messages, wait_until, Cli, Daemon, Workspace};
+use support::{messages, wait_until, Cli, Daemon, Mcp, Workspace};
 
 const TESTS: &[(&str, fn())] = &[
     (
@@ -175,7 +175,7 @@ fn cancelled_start_is_taken_over_by_the_next_request() {
     assert!(daemon.runtime.block_on(cancelled).is_err());
 
     workspace.signal("finish-start");
-    assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 2"]);
+    assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 1"]);
 }
 
 fn shutdown_during_a_start_leaves_no_server_behind() {
@@ -344,12 +344,7 @@ fn requests_on_one_connection_are_answered_as_they_finish() {
         let reply: Option<HandshakeResponse> = read_frame(&mut stream).await.expect("handshake");
         assert!(reply.expect("handshake reply").compatible);
 
-        let request = |id, method: &str, params| IpcRequest {
-            id,
-            method: method.to_string(),
-            params,
-            client_path: None,
-        };
+        let request = |id, method: &str, params| IpcRequest::new(id, method, params);
         let params = json!({ "file": file, "workspace_root": workspace.root() });
         for request in [
             request(7, "lsp/outline", params.clone()),
@@ -462,56 +457,6 @@ fn rejected_request_is_not_sent_twice() {
     let stderr = String::from_utf8_lossy(&check.stderr).into_owned();
     assert!(stderr.contains("exited during initialization"), "{stderr}");
     assert_eq!(workspace.count("initialize"), 1);
-}
-
-/// `fastlsp mcp` child process driven over its standard streams.
-struct Mcp {
-    child: std::process::Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Mcp {
-    fn start(cli: &Cli) -> Self {
-        let mut child = cli
-            .command(&["mcp"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn fastlsp mcp");
-        Self {
-            stdin: child.stdin.take(),
-            stdout: BufReader::new(child.stdout.take().expect("stdout")),
-            child,
-        }
-    }
-
-    fn send(&mut self, mut message: Value) {
-        message["jsonrpc"] = json!("2.0");
-        let stdin = self.stdin.as_mut().expect("open stdin");
-        writeln!(stdin, "{message}").expect("send message");
-    }
-
-    fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).expect("read response");
-        serde_json::from_str(&line).expect("JSON response")
-    }
-
-    fn expect_check(&mut self, diagnostic: &str) {
-        self.send(json!({
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": "check", "arguments": { "path": "main.ts" } }
-        }));
-        let response = self.receive();
-        let text = response["result"]["content"][0]["text"].to_string();
-        assert!(text.contains(diagnostic), "{response}");
-    }
-
-    fn finish(mut self) {
-        drop(self.stdin);
-        assert!(self.child.wait().expect("wait for mcp").success());
-    }
 }
 
 // --- Windows launchers -------------------------------------------------------

@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::files::read_source_text;
-use crate::daemon::root::{is_source_in_output, leads_off_disk, off_disk_error, Language};
+use crate::daemon::root::{
+    is_linked_worktree, is_source_in_output, leads_off_disk, off_disk_error, Language,
+};
 use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::uri::path_to_uri;
@@ -431,20 +433,148 @@ impl PendingChanges {
             let is_new = change_type == FileChangeType::Created;
             self.by_path.insert(path, NetChange { is_new, is_gone });
         } else {
-            // An incomplete list is useless, so do not keep the memory either.
-            self.overflowed = true;
-            self.by_path = BTreeMap::new();
+            self.overflow();
         }
+    }
+
+    /// Records that some changes are not known.
+    fn overflow(&mut self) {
+        // An incomplete list is useless, so do not keep the memory either.
+        self.overflowed = true;
+        self.by_path = BTreeMap::new();
+    }
+
+    /// Returns true if `path`, which is gone, may have been a directory whose files are gone as
+    /// well without having been reported.
+    fn may_hide_files(&self, path: &Path) -> bool {
+        let is_known = self.by_path.get(path).is_some_and(|change| change.is_new);
+        let is_dotfile = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        if is_known || is_dotfile || path.extension().is_some() {
+            return false;
+        }
+        // Deleting a directory reports its files first.
+        !self
+            .by_path
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .take_while(|(other, _)| other.starts_with(path))
+            .any(|(_, change)| change.is_gone)
     }
 }
 
-/// Filesystem watcher wrapping `notify::RecommendedWatcher` that collects LSP-compatible
-/// `WatchedFileEvent` items until the next request forwards them.
+/// Something that happened in a watched directory, as far as the operating system tells.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirectoryChange {
+    /// Created, or moved here from elsewhere.
+    Created(PathBuf),
+    Changed(PathBuf),
+    Deleted(PathBuf),
+    /// No longer here. If it was a directory, nothing is said about what was in it.
+    Gone(PathBuf),
+    /// Changes were not reported, or will not be from now on.
+    Lost,
+}
+
+/// How long the answer to whether a directory is a linked worktree is reused.
+const WORKTREE_CACHE_AGE: Duration = Duration::from_secs(1);
+
+/// Turns the changes in `root` into pending changes of files.
+struct ChangeRecorder {
+    root: PathBuf,
+    pending: Arc<Mutex<PendingChanges>>,
+    worktrees: HashMap<PathBuf, bool>,
+    worktrees_read_at: Instant,
+}
+
+impl ChangeRecorder {
+    fn on_change(&mut self, change: DirectoryChange) {
+        let (path, change_type) = match change {
+            DirectoryChange::Created(path) => (path, FileChangeType::Created),
+            DirectoryChange::Changed(path) => (path, FileChangeType::Changed),
+            DirectoryChange::Deleted(path) => (path, FileChangeType::Deleted),
+            DirectoryChange::Gone(path) => {
+                if self.is_ignored(&path) {
+                    return;
+                }
+                let mut pending = lock(&self.pending);
+                if pending.may_hide_files(&path) {
+                    pending.overflow();
+                }
+                pending.record(path, FileChangeType::Deleted);
+                return;
+            }
+            DirectoryChange::Lost => {
+                lock(&self.pending).overflow();
+                return;
+            }
+        };
+        if self.is_ignored(&path) {
+            return;
+        }
+        let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+        // The files in a directory that was moved here are not reported on their own.
+        if change_type == FileChangeType::Created && is_dir(&path) {
+            self.record_files_below(&path);
+        }
+        lock(&self.pending).record(path, change_type);
+    }
+
+    fn record_files_below(&mut self, dir: &Path) {
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            // A directory that is gone again is reported by itself.
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if self.is_ignored(&path) {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    dirs.push(path);
+                    continue;
+                }
+                let mut pending = lock(&self.pending);
+                pending.record(path, FileChangeType::Created);
+                if pending.overflowed {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_ignored(&mut self, path: &Path) -> bool {
+        if should_ignore_watched_path(&self.root, path) {
+            return true;
+        }
+        if self.worktrees_read_at.elapsed() > WORKTREE_CACHE_AGE {
+            self.worktrees.clear();
+            self.worktrees_read_at = Instant::now();
+        }
+        let (root, worktrees) = (&self.root, &mut self.worktrees);
+        path.ancestors().take_while(|dir| dir != root).any(|dir| {
+            if let Some(known) = worktrees.get(dir) {
+                return *known;
+            }
+            let is_worktree = is_linked_worktree(dir);
+            // Files are not asked about again, and there are many of them.
+            if dir != path {
+                worktrees.insert(dir.to_path_buf(), is_worktree);
+            }
+            is_worktree
+        })
+    }
+}
+
+/// Filesystem watcher that collects LSP-compatible `WatchedFileEvent` items until the next request
+/// forwards them.
 ///
 /// Repeated changes of a path are merged, and the number of remembered paths is bounded,
 /// so a workspace that nobody queries cannot accumulate events without limit.
 pub struct WorkspaceWatcher {
-    _watcher: RecommendedWatcher,
+    #[cfg(windows)]
+    _source: crate::ipc::windows::DirectoryWatcher,
+    #[cfg(unix)]
+    _source: notify::RecommendedWatcher,
     pending: Arc<Mutex<PendingChanges>>,
 }
 
@@ -456,30 +586,16 @@ impl WorkspaceWatcher {
 
     fn with_capacity(root: &Path, capacity: usize) -> Result<Self> {
         let pending = Arc::new(Mutex::new(PendingChanges::new(capacity)));
-        let sink = Arc::clone(&pending);
-        let watched_root = root.to_path_buf();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let Ok(event) = res else {
-                return;
-            };
-            let Some(change_type) = map_event_kind(&event.kind) else {
-                return;
-            };
-            let mut pending = lock(&sink);
-            for path in event.paths {
-                if !should_ignore_watched_path(&watched_root, &path) {
-                    pending.record(path, change_type);
-                }
-            }
-        })
-        .map_err(|e| FastLspError::Protocol(format!("failed to initialize file watcher: {e}")))?;
-
-        watcher
-            .watch(root, RecursiveMode::Recursive)
+        let recorder = ChangeRecorder {
+            root: root.to_path_buf(),
+            pending: Arc::clone(&pending),
+            worktrees: HashMap::new(),
+            worktrees_read_at: Instant::now(),
+        };
+        let source = watch_directory(root, recorder)
             .map_err(|e| FastLspError::Protocol(format!("failed to watch workspace root: {e}")))?;
-
         Ok(Self {
-            _watcher: watcher,
+            _source: source,
             pending,
         })
     }
@@ -510,8 +626,9 @@ impl WorkspaceWatcher {
             .collect()
     }
 
-    /// Returns true once more paths changed than can be remembered. The language server
-    /// can then no longer be told what changed and has to load the workspace again.
+    /// Returns true once it is not known what changed: more paths than can be remembered, or some
+    /// that the operating system did not report. The language server can then no longer be told and
+    /// has to load the workspace again.
     pub fn overflowed(&self) -> bool {
         lock(&self.pending).overflowed
     }
@@ -522,13 +639,54 @@ fn lock(pending: &Mutex<PendingChanges>) -> MutexGuard<'_, PendingChanges> {
     pending.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn map_event_kind(kind: &EventKind) -> Option<FileChangeType> {
-    match kind {
-        EventKind::Create(_) => Some(FileChangeType::Created),
-        EventKind::Modify(_) => Some(FileChangeType::Changed),
-        EventKind::Remove(_) => Some(FileChangeType::Deleted),
-        _ => None,
-    }
+#[cfg(windows)]
+fn watch_directory(
+    root: &Path,
+    mut recorder: ChangeRecorder,
+) -> std::io::Result<crate::ipc::windows::DirectoryWatcher> {
+    crate::ipc::windows::DirectoryWatcher::watch(root, move |change| recorder.on_change(change))
+}
+
+#[cfg(unix)]
+fn watch_directory(
+    root: &Path,
+    mut recorder: ChangeRecorder,
+) -> notify::Result<notify::RecommendedWatcher> {
+    use notify::Watcher;
+
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        for change in directory_changes(event) {
+            recorder.on_change(change);
+        }
+    })?;
+    watcher.watch(root, notify::RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+#[cfg(unix)]
+fn directory_changes(event: notify::Result<notify::Event>) -> Vec<DirectoryChange> {
+    use notify::event::{EventKind, ModifyKind};
+
+    let event = match event {
+        Ok(event) if !event.need_rescan() => event,
+        // Among other things, the limit for watched directories was reached.
+        _ => return vec![DirectoryChange::Lost],
+    };
+    let to_change: fn(PathBuf) -> DirectoryChange = match event.kind {
+        EventKind::Create(_) => DirectoryChange::Created,
+        // Not every platform tells the old name from the new one.
+        EventKind::Modify(ModifyKind::Name(_)) => |path| {
+            if fs::symlink_metadata(&path).is_ok() {
+                DirectoryChange::Created(path)
+            } else {
+                DirectoryChange::Gone(path)
+            }
+        },
+        EventKind::Modify(_) => DirectoryChange::Changed,
+        EventKind::Remove(_) => DirectoryChange::Deleted,
+        _ => return Vec::new(),
+    };
+    event.paths.into_iter().map(to_change).collect()
 }
 
 /// Returns true for the configuration files of TypeScript and JavaScript projects.
@@ -579,6 +737,91 @@ fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collects changes until `done` accepts them, as a request would see them after a while.
+    fn changes_until(
+        watcher: &WorkspaceWatcher,
+        done: impl Fn(&BTreeMap<PathBuf, FileChangeType>) -> bool,
+    ) -> BTreeMap<PathBuf, FileChangeType> {
+        let mut seen = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(&seen) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            let events = watcher.drain_pending();
+            seen.extend(
+                events
+                    .into_iter()
+                    .map(|event| (event.path, event.change_type)),
+            );
+        }
+        seen
+    }
+
+    #[test]
+    fn changes_are_never_lost_without_notice() {
+        const FILES: usize = 3000;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        {
+            // Keeps the watcher from getting on, like a busy machine.
+            let _pending = lock(&watcher.pending);
+            for i in 0..FILES {
+                fs::write(root.join(format!("generated_module_{i}.ts")), "").unwrap();
+            }
+        }
+        let seen = std::cell::Cell::new(0);
+        let changes = changes_until(&watcher, |changes| {
+            seen.set(changes.len());
+            changes.len() == FILES || watcher.overflowed()
+        });
+        assert!(
+            changes.len() == FILES || watcher.overflowed(),
+            "{} of {FILES} changes are unknown",
+            FILES - changes.len()
+        );
+    }
+
+    #[test]
+    fn renamed_files_are_gone_under_their_old_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let [old, new, away] = ["old.ts", "new.ts", "away.ts"].map(|name| root.join(name));
+        fs::write(&old, "").unwrap();
+        fs::write(&away, "").unwrap();
+        let elsewhere = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        fs::rename(&old, &new).unwrap();
+        fs::rename(&away, elsewhere.path().join("away.ts")).unwrap();
+        let changes = changes_until(&watcher, |changes| changes.len() == 3);
+        let expected = [
+            (away, FileChangeType::Deleted),
+            (new, FileChangeType::Created),
+            (old, FileChangeType::Deleted),
+        ];
+        assert_eq!(changes, expected.into());
+    }
+
+    #[test]
+    fn files_in_moved_directories_are_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let elsewhere = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        let source = elsewhere.path().join("lib");
+        fs::create_dir_all(source.join("deep")).unwrap();
+        fs::write(source.join("deep").join("a.ts"), "").unwrap();
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        fs::rename(&source, root.join("lib")).unwrap();
+        let moved = root.join("lib").join("deep").join("a.ts");
+        let changes = changes_until(&watcher, |changes| changes.contains_key(&moved));
+        assert_eq!(changes.get(&moved), Some(&FileChangeType::Created));
+        assert!(!watcher.overflowed());
+
+        // What was in there is not known, so the server has to start over.
+        fs::rename(root.join("lib"), &source).unwrap();
+        changes_until(&watcher, |_| watcher.overflowed());
+        assert!(watcher.overflowed());
+    }
 
     #[test]
     fn only_utf8_text_is_read_as_source() {
@@ -730,10 +973,10 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let watcher = WorkspaceWatcher::with_capacity(&root, 8).unwrap();
         let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !done() {
                 assert!(Instant::now() < deadline, "timed out waiting for {what}");
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20));
             }
         };
 
@@ -839,7 +1082,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (a, b) = (root.join("a.ts"), root.join("b.ts"));
-        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let write = |path: &Path, text: &str| {
             fs::write(path, text).unwrap();
             let file = fs::File::options().write(true).open(path).unwrap();
