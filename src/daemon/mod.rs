@@ -1,5 +1,6 @@
 pub mod client;
 pub mod files;
+pub(crate) mod listing;
 pub mod logger;
 pub mod registry;
 pub mod root;

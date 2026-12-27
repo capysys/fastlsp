@@ -240,13 +240,13 @@ These limits apply:
 | Memory per language server | 2 GiB including its child processes, then the server is stopped once it is unused |
 | Memory of all language servers | Three quarters of the physical memory (`FASTLSP_MAX_MEMORY_MB`, at least 256) |
 | Time per request | 120 seconds (`FASTLSP_REQUEST_TIMEOUT_SECS`, 1 to 3600) |
-| Silence of a language server | Half of the time per request, then it counts as hung and is replaced |
+| Silence of a language server | 5 seconds if everyone who waited for it has given up, otherwise half of the time per request, then it counts as hung and is replaced |
 
 Each package of a monorepo takes one language server per language. If you work on more than six at a time, set `FASTLSP_MAX_SERVERS` (1 to 64) in the environment of the process that starts the daemon, for example the MCP client, and run `fastlsp stop` once.
 
 If all language servers together exceed their memory limit, unused ones are stopped first, starting with the least recently used. If that is not enough, the largest one in use is stopped as well. Its requests fail with an error that names the limit. No other limit stops a server while it works on a request, unless it is hung.
 
-A request that takes too long fails with an error that contains `timed out`. The next one works, if necessary with a new language server. `FASTLSP_REQUEST_TIMEOUT_SECS` applies to the process that has it in its environment. The daemon uses the value it was started with for others, and to tell when a server is hung. If you raise `FASTLSP_INDEXING_TIMEOUT_SECS` above 30 seconds, requests by default get 90 seconds more than that.
+A request that takes too long fails with an error that contains `timed out`. If the language server is the reason, it is replaced once it has been silent for five seconds. If the new one hangs as well, it gets half of the time per request, because it may just be slow. `FASTLSP_REQUEST_TIMEOUT_SECS` applies to the process that has it in its environment. The daemon uses the value it was started with for others, and to tell when a server is hung. If you raise `FASTLSP_INDEXING_TIMEOUT_SECS` above 30 seconds, requests by default get 90 seconds more than that.
 
 ## Updates
 

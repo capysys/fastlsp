@@ -70,8 +70,9 @@ pub const REFERENCES_TIMEOUT: Duration = Duration::from_secs(45);
 /// Bounded wait for all other requests.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Silence after an unfinished request that is worth asking whether the server is hung.
-const SUSPICIOUS_SILENCE: Duration = Duration::from_secs(5);
+/// Silence after which a server counts as hung if nobody has waited for it for longer than those
+/// who gave up on it.
+const HANG_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How often to look for a sign of life from a server that may be hung.
 const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -435,10 +436,16 @@ struct Connection {
     next_id: AtomicU64,
     /// When the latest message of any kind arrived.
     heard_at: Mutex<Instant>,
-    /// Silence after which a server that was asked something counts as hung.
+    /// Silence after which a server that was asked something counts as hung in any case.
     hang_limit: Duration,
     /// Set while [`Self::suspect`] waits for a sign of life.
     is_suspected: AtomicBool,
+    /// Set once the server was ended for its silence.
+    is_hung: AtomicBool,
+    /// The server only counts as hung after `hang_limit`, until it has answered a request.
+    has_more_time: AtomicBool,
+    /// When each [`ClientUse`] began.
+    uses: Mutex<HashMap<u64, Instant>>,
     diagnostics: Arc<Mutex<DiagnosticsStore>>,
     progress: Mutex<ProgressTracker>,
     compiler_log: Mutex<CompilerLog>,
@@ -451,12 +458,12 @@ struct Connection {
 
 impl Connection {
     /// Marks the server as gone and fails every in-flight request immediately. Only the first
-    /// reason counts.
-    fn mark_dead(&self, exit: impl Into<ServerExit>) {
+    /// reason counts. Returns false if it had been given before.
+    fn mark_dead(&self, exit: impl Into<ServerExit>) -> bool {
         let mut exit = exit.into();
         // Set the state before draining: `register` checks it under the same lock, so
         // no request can slip in after the drain and wait for its full timeout.
-        self.exit.send_if_modified(|current| {
+        let is_first = self.exit.send_if_modified(|current| {
             if let Some(first) = current {
                 exit = first.clone();
                 return false;
@@ -472,6 +479,23 @@ impl Connection {
             }
         }
         self.signal_activity();
+        is_first
+    }
+
+    /// Asks the server to shut down, unless it is gone already.
+    ///
+    /// Requests in progress fail first, and can then be repeated elsewhere. The server would
+    /// otherwise reject them, which looks like an answer, and an empty one to many callers.
+    fn request_shutdown(&self) -> Option<Reply> {
+        if !self.mark_dead("it was told to stop") {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, reply) = oneshot::channel();
+        self.pending.lock().ok()?.insert(id, tx);
+        self.send(&request_message(id, "shutdown", &Value::Null), None)
+            .ok()?;
+        Some(reply)
     }
 
     /// Ends the server without giving it a chance to do so itself.
@@ -504,9 +528,15 @@ impl Connection {
         self.pending.lock().ok()?.remove(&id)
     }
 
-    /// Queues one message. It is sent as a whole, whatever happens to the caller, or else the rest
-    /// of the connection would be unusable.
+    /// Queues one message for a server in use.
     fn enqueue(&self, message: &Value, written: Option<oneshot::Sender<()>>) -> Result<()> {
+        self.ensure_alive()?;
+        self.send(message, written)
+    }
+
+    /// Queues one message, even for a server that was told to stop. It is sent as a whole, whatever
+    /// happens to the caller, or else the rest of the connection would be unusable.
+    fn send(&self, message: &Value, written: Option<oneshot::Sender<()>>) -> Result<()> {
         let payload = serde_json::to_vec(message)?;
         if payload.len() > MAX_LSP_FRAME_BYTES {
             return Err(FastLspError::FrameTooLarge {
@@ -514,8 +544,7 @@ impl Connection {
                 limit: MAX_LSP_FRAME_BYTES,
             });
         }
-        self.ensure_alive()?;
-        // Fails if the server is gone since, which the caller finds out from `written`.
+        // Fails if the server is gone, which the caller finds out from `written`.
         let _ = self.outbox.send(OutgoingFrame { payload, written });
         Ok(())
     }
@@ -523,9 +552,11 @@ impl Connection {
     /// Writes one message and waits until the server has taken it.
     async fn write(&self, message: &Value) -> Result<()> {
         let (written, receipt) = oneshot::channel();
+        let mut exit = self.exit.subscribe();
         self.enqueue(message, Some(written))?;
-        if receipt.await.is_ok() {
-            return Ok(());
+        tokio::select! {
+            Ok(()) = receipt => return Ok(()),
+            _ = exit.wait_for(Option::is_some) => {}
         }
         self.ensure_alive()?;
         Err(FastLspError::ServerExited(
@@ -545,9 +576,21 @@ impl Connection {
         *self.heard_at.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
     }
 
+    /// Returns the silence after which the server counts as hung for those who gave up on something
+    /// they asked at `asked_at`.
+    fn patience(&self, asked_at: Instant) -> Duration {
+        let uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        // It may be busy with what somebody else asked before and still waits for.
+        let is_awaited = uses.values().any(|since| *since < asked_at);
+        if is_awaited || self.has_more_time.load(Ordering::SeqCst) {
+            self.hang_limit
+        } else {
+            HANG_PATIENCE.min(self.hang_limit)
+        }
+    }
+
     /// Finds out whether a server that did not finish what it was asked at `asked_at` is only busy.
-    /// If it says nothing at all within the limit, it is ended, so that the next request gets a
-    /// new one.
+    /// If it goes on to say nothing at all, it is ended, so that the next request gets a new one.
     fn suspect(self: &Arc<Self>, asked_at: Instant) {
         // Requests may be dropped together with the runtime, which ends the server anyway.
         let Ok(runtime) = Handle::try_current() else {
@@ -563,13 +606,16 @@ impl Connection {
             // It may have nothing to say about what it was asked, but it has to reject this.
             let id = connection.next_id.fetch_add(1, Ordering::Relaxed);
             let _ = connection.enqueue(&request_message(id, BARRIER_REQUEST, &Value::Null), None);
-            let limit = connection.hang_limit;
-            let deadline = (silent_since + limit).max(Instant::now() + limit / 4);
+            let probed_at = Instant::now();
             let mut exit = connection.exit.subscribe();
             while connection.heard_at() == last_heard && !connection.is_dead() {
+                // Others may give up as well in the meantime.
+                let limit = connection.patience(asked_at);
+                let deadline = (silent_since + limit).max(probed_at + limit / 4);
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     let secs = silent_since.elapsed().as_secs();
+                    connection.is_hung.store(true, Ordering::SeqCst);
                     connection.abort(format!("it has not responded for {secs}s").into());
                     break;
                 }
@@ -607,20 +653,41 @@ impl Drop for PendingRequest<'_> {
             "params": { "id": self.id }
         });
         let _ = self.connection.enqueue(&cancel, None);
-        let patience = SUSPICIOUS_SILENCE.min(self.connection.hang_limit / 2);
-        if self.sent_at.elapsed() >= patience {
-            self.connection.suspect(self.sent_at);
-        }
+        self.connection.suspect(self.sent_at);
     }
 }
 
-/// Sends queued messages until the server is gone.
+/// Use of a server by one request, which may consist of many to the server.
+pub struct ClientUse {
+    connection: Arc<Connection>,
+    id: u64,
+    since: Instant,
+}
+
+impl ClientUse {
+    pub fn since(&self) -> Instant {
+        self.since
+    }
+}
+
+impl Drop for ClientUse {
+    fn drop(&mut self) {
+        let mut uses = self
+            .connection
+            .uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        uses.remove(&self.id);
+    }
+}
+
+/// Sends queued messages until the server has `ended`.
 async fn write_frames(
     mut stdin: ChildStdin,
     mut queue: mpsc::UnboundedReceiver<OutgoingFrame>,
     connection: Arc<Connection>,
+    mut ended: watch::Receiver<bool>,
 ) {
-    let mut exit = connection.exit.subscribe();
     let write_all = async {
         while let Some(frame) = queue.recv().await {
             let write = write_lsp_frame(&mut stdin, &frame.payload);
@@ -630,7 +697,10 @@ async fn write_frames(
                         let _ = written.send(());
                     }
                 }
-                Ok(Err(err)) => return connection.mark_dead(format!("write failed: {err}")),
+                Ok(Err(err)) => {
+                    connection.mark_dead(format!("write failed: {err}"));
+                    return;
+                }
                 Err(_) => {
                     let secs = connection.hang_limit.as_secs();
                     let reason = format!("it has not read its input for {secs}s");
@@ -641,7 +711,7 @@ async fn write_frames(
     };
     tokio::select! {
         () = write_all => {}
-        _ = exit.wait_for(Option::is_some) => {}
+        _ = ended.wait_for(|ended| *ended) => {}
     }
 }
 
@@ -710,7 +780,8 @@ impl LspClient {
     /// Workspace-wide diagnostics are limited to files inside `diagnostics_root`, which
     /// may enclose `workspace_root` (e.g. the repository containing a package).
     ///
-    /// A server that says nothing for `hang_limit` after it was asked something is ended.
+    /// A server that says nothing for `hang_limit` after it was asked something is ended, and if
+    /// nobody waits for it anymore, sooner.
     pub async fn spawn_and_initialize(
         server: &ResolvedServer,
         workspace_root: &Path,
@@ -773,6 +844,9 @@ impl LspClient {
             heard_at: Mutex::new(Instant::now()),
             hang_limit,
             is_suspected: AtomicBool::new(false),
+            is_hung: AtomicBool::new(false),
+            has_more_time: AtomicBool::new(false),
+            uses: Mutex::default(),
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::with_workspace_root(
                 diagnostics_root.to_path_buf(),
             ))),
@@ -784,7 +858,13 @@ impl LspClient {
             activity: watch::Sender::new(0),
             logger: logger.clone(),
         });
-        tokio::spawn(write_frames(stdin, queue, Arc::clone(&connection)));
+        let (ended_tx, ended) = watch::channel(false);
+        tokio::spawn(write_frames(
+            stdin,
+            queue,
+            Arc::clone(&connection),
+            ended.clone(),
+        ));
 
         // Pre-register server-to-client request handlers BEFORE sending `initialize`.
         let server_handlers = build_server_handlers(workspace_settings(language, options.clone()));
@@ -844,7 +924,6 @@ impl LspClient {
 
         let processes = Arc::new(processes);
         let (stop, stop_requested) = watch::channel(false);
-        let (ended_tx, ended) = watch::channel(false);
         tokio::spawn(supervise(
             child,
             Arc::clone(&processes),
@@ -963,6 +1042,39 @@ impl LspClient {
     /// Ends the server at once. Its requests fail with `exit`.
     pub fn abort(&self, exit: ServerExit) {
         self.connection.abort(exit);
+    }
+
+    /// Registers a request that will need the server until the returned value is dropped.
+    pub fn begin_use(&self) -> ClientUse {
+        let connection = Arc::clone(&self.connection);
+        let id = self.next_request_id();
+        let since = Instant::now();
+        connection
+            .uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, since);
+        ClientUse {
+            connection,
+            id,
+            since,
+        }
+    }
+
+    pub fn is_in_use(&self) -> bool {
+        let uses = self.connection.uses.lock();
+        !uses.unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// Returns true if the server was ended because it was hung.
+    pub fn is_hung(&self) -> bool {
+        self.connection.is_hung.load(Ordering::SeqCst)
+    }
+
+    /// Gives the server as much time for its first answer as there is, because another one took too
+    /// long for the same project. It might otherwise be replaced over and over, however close it is.
+    pub fn allow_more_time(&self) {
+        self.connection.has_more_time.store(true, Ordering::SeqCst);
     }
 
     /// Checks that the server is not hung after it did not finish what it was asked at `asked_at`.
@@ -1084,7 +1196,10 @@ impl LspClient {
         loop {
             attempt += 1;
             match self.send_request_once(method, params.clone(), limit).await {
-                Ok(val) => return Ok(val),
+                Ok(val) => {
+                    self.connection.has_more_time.store(false, Ordering::SeqCst);
+                    return Ok(val);
+                }
                 Err(FastLspError::LspRpc { code, message })
                     if is_retryable_lsp_error(code) && attempt < self.retry_policy.max_attempts =>
                 {
@@ -1556,16 +1671,17 @@ impl LspClient {
         .await
     }
 
-    /// Gracefully shuts down the child language server (`shutdown` + `exit`), falling
-    /// back to forced process-tree / process-group termination if it does not exit promptly.
+    /// Fails all requests in progress and gracefully shuts down the child language server
+    /// (`shutdown` + `exit`), falling back to forced process-tree / process-group termination if it
+    /// does not exit promptly.
     pub async fn shutdown(&self) {
-        if self.is_alive() {
-            let _ = timeout(
-                LSP_SHUTDOWN_REQUEST_TIMEOUT,
-                self.send_request_once("shutdown", Value::Null, LSP_SHUTDOWN_REQUEST_TIMEOUT),
-            )
-            .await;
-            let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
+        if let Some(reply) = self.connection.request_shutdown() {
+            let _ = timeout(LSP_SHUTDOWN_REQUEST_TIMEOUT, reply).await;
+            let (written, receipt) = oneshot::channel();
+            let exit = json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
+            if self.connection.send(&exit, Some(written)).is_ok() {
+                let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, receipt).await;
+            }
         }
 
         self.stop.send_replace(true);
@@ -1613,7 +1729,7 @@ fn dispatch_incoming_message(
                 "result": result
             });
             // Waiting for the server to read it could keep it from writing.
-            let _ = connection.enqueue(&response, None);
+            let _ = connection.send(&response, None);
             if method == "window/workDoneProgress/create" {
                 if let (Some(token), Ok(mut tracker)) =
                     (progress_token(&params), connection.progress.lock())

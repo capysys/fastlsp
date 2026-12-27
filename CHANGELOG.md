@@ -38,7 +38,7 @@ A repository can no longer choose which programs run, and neither the daemon nor
 ### Fixed
 
 - On Windows, changes were lost without notice if many files changed at once, and results could then describe old files. Of 3,000 changes in a test, 2,998 went missing.
-- A renamed file was reported to the language server as changed instead of deleted, and files in a directory that was moved into the project were not reported at all.
+- A renamed file was reported to the language server as changed instead of deleted, and files in a directory that was moved into the project or out of it were not reported at all.
 - A language server that hung stayed in use, so that every further call timed out as well. It is now replaced, and so is one that no longer reads its input, for which calls used to wait without end.
 - Cancelled calls, and those of a client that has ended, went on in the language server.
 - `fastlsp stop` and updates made calls of other clients fail. They are now sent again to the next daemon.

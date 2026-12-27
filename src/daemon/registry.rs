@@ -888,6 +888,8 @@ pub fn toolchain_id(
         }
         name.hash(&mut hasher);
     }
+    // A client that says nothing about its variables gets those of the daemon.
+    search.client_env.is_some().hash(&mut hasher);
     if let Some(client_env) = &search.client_env {
         for entry in environment::relevant_to_servers(client_env) {
             entry.hash(&mut hasher);

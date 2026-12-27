@@ -139,8 +139,8 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
-    /// Silence after which a language server that was asked something counts as hung. This leaves
-    /// time to repeat the request on a new one.
+    /// Silence after which a language server that was asked something counts as hung, even if a
+    /// request still waits for it. This leaves time to repeat the request on a new one.
     pub fn hang_limit(&self) -> Duration {
         self.request_limit / 2
     }

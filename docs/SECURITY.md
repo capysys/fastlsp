@@ -93,10 +93,11 @@ All shells, editors and agents of your user share one daemon, and calls for the 
 | --- | --- |
 | Two worktrees of a repository never see the diagnostics of each other, while four clients work on them at the same time. Each worktree has one language server for all clients. | `independent_clients_and_worktrees_do_not_affect_each_other` |
 | Files of a linked worktree inside of the main checkout are neither reported to its language server nor part of its results. | `changes_in_a_nested_worktree_are_not_those_of_the_main_checkout`, `files_of_nested_worktrees_do_not_belong_to_the_workspace` |
-| Calls only share a language server if they find the same language server and toolchain on their `PATH`. | `clients_only_share_a_server_with_the_same_toolchain` |
+| Calls only share a language server if they find the same language server and toolchain on their `PATH`. Clients of older versions, which get the variables of the daemon, never share one with newer ones. | `clients_only_share_a_server_with_the_same_toolchain`, `clients_that_send_no_environment_have_servers_of_their_own` |
 | A client can only cancel its own requests. | `requests_are_only_cancelled_by_their_own_connection` |
 | A client that goes away or cancels a call does not affect others, and leaves the language server with the right text. | `cancelled_start_is_taken_over_by_the_next_request`, `abandoned_requests_leave_documents_in_sync` |
-| If a client stops the daemon, calls of others are answered by the next one. | `requests_survive_that_another_client_stops_the_daemon` |
+| If a client stops the daemon, calls of others are answered by the next one, and not by a language server that is about to end. | `requests_survive_that_another_client_stops_the_daemon`, `unfinished_requests_are_not_answered_by_a_server_that_stops` |
+| A client that gives up early does not end a language server that an older call still waits for, unless it is silent for half of the time a call may take. | `impatient_clients_do_not_end_servers_that_others_wait_for` |
 
 ## Network
 
@@ -152,9 +153,9 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | A language server that passes its memory limit, including its child processes, is stopped once it is unused. | `servers_that_need_too_much_memory_are_stopped` |
 | If all language servers together pass three quarters of the physical memory (`FASTLSP_MAX_MEMORY_MB`), they are stopped until they do not, unused ones first. | `unused_servers_make_room_in_memory`, `requests_fail_if_their_server_needs_too_much_memory`, `max_memory_env_defaults_to_a_share_of_the_physical_memory` |
 | Every request ends within its limit, 120 seconds by default (`FASTLSP_REQUEST_TIMEOUT_SECS`). | `requests_fail_within_their_limit`, `request_timeout_env_is_optional_and_clamped` |
-| A language server that hangs or stops reading is replaced. | `hung_servers_are_replaced`, `servers_that_stop_reading_are_replaced` |
+| A language server that hangs or stops reading is replaced. | `hung_servers_are_replaced`, `hung_servers_are_replaced_for_impatient_clients`, `servers_that_stop_reading_are_replaced`, `servers_that_stop_reading_are_replaced_for_impatient_clients` |
 | Work that nobody waits for anymore is cancelled in the language server. | `cancelled_calls_are_cancelled_in_the_language_server`, `requests_of_a_client_that_went_away_are_cancelled` |
-| If file changes are lost, the language server is replaced instead of answering for old files. | `changes_are_never_lost_without_notice` |
+| If file changes are lost, the language server is replaced instead of answering for old files. Files in a directory that is moved away count as deleted. | `changes_are_never_lost_without_notice`, `files_in_directories_that_are_gone_are_deleted`, `deleted_files_do_not_hide_others_that_moved`, `files_in_new_directories_that_are_gone_again_are_deleted` |
 | A language server and its child processes end together. | `servers_end_with_their_helpers_but_without_each_other` |
 | On Windows and Linux, they end even if the daemon is killed. | `windows_servers_do_not_outlive_a_killed_daemon` (Windows), `linux_servers_do_not_outlive_a_killed_daemon` (Linux) |
 

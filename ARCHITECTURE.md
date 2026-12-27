@@ -73,7 +73,7 @@ An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 
 **Process trees.** The process fastlsp starts is often only a launcher: `pyright-langserver.exe` from pip starts Python, which starts Node.js. `src/ipc/processes.rs` therefore treats each server as a tree that is measured and ended as a whole, and independently of the other servers. On Windows, the tree is a job object of its own, which the process joins before it runs its first instruction. On Unix, it is a process group. A task in `src/lsp/client.rs` owns the process and ends the rest of the tree when it exits. Unix processes get `SIGTERM` first, and `SIGKILL` if any of the group is left after 300 ms.
 
-**End.** On `fastlsp stop`, Ctrl-C, or `SIGTERM` and `SIGHUP` on Unix, the daemon shuts down its servers and gives open connections one second to deliver their last responses. Requests that fail because of that get an error code of their own (`DAEMON_STOPPING_CODE`), and clients send them again to the next daemon. If it is killed instead, the job objects end the servers on Windows and `PR_SET_PDEATHSIG` on Linux. macOS has no equivalent, so servers there depend on noticing that their input was closed.
+**End.** On `fastlsp stop`, Ctrl-C, or `SIGTERM` and `SIGHUP` on Unix, the daemon shuts down its servers and gives open connections one second to deliver their last responses. Requests in progress fail before their server is told to stop, because servers reject what they have not finished, which looks like an answer. They get an error code of their own (`DAEMON_STOPPING_CODE`), and clients send them again to the next daemon. If it is killed instead, the job objects end the servers on Windows and `PR_SET_PDEATHSIG` on Linux. macOS has no equivalent, so servers there depend on noticing that their input was closed.
 
 **Fallback.** If a sandbox denies access to the channel, the request runs on a daemon state inside the calling process. One CLI command then pays for a cold start every time, while `fastlsp mcp` keeps that state for as long as it runs.
 
@@ -91,19 +91,26 @@ A client uses one connection for all of its requests, including concurrent ones.
 
 **Cancellation.** If a caller gives up, the client sends `daemon/cancel` with the `id` of the request. The daemon only looks for it among the requests of the same connection. When a connection ends, all of its requests are cancelled. Either way, the language server receives `$/cancelRequest` for what it is still working on. Two things go on: a start of a language server, which the next request takes over, and bringing documents up to date, because a message that was only half accounted for would leave the server with another text than fastlsp thinks.
 
-**Deadlines.** The daemon answers every request within 120 seconds (`FASTLSP_REQUEST_TIMEOUT_SECS`), if need be with an error. The client asks every 30 seconds with `daemon/ping` whether the daemon is still working, and gives up if there is no answer within ten.
+**Deadlines.** The daemon answers every request within 120 seconds (`FASTLSP_REQUEST_TIMEOUT_SECS`), if need be with an error. The client asks every 30 seconds with `daemon/ping` whether the daemon is still working, and gives up if there is no answer within ten. This does not count as one of the 32 requests, or else a busy daemon would look like a dead one.
 
 ## Sessions and server discovery
 
 A session is one running language server. Its key (`SessionKey` in `src/daemon/server/session.rs`) consists of the nearest project manifest, the git worktree, the language, with TypeScript and JavaScript sharing one, and the toolchain of the client. The packages of a monorepo and the worktrees of a repository get separate servers.
 
-The toolchain is a hash (`toolchain_id` in `src/daemon/registry.rs`) of the language servers and programs such as `python`, `node` and `cargo` that the `PATH` of the client leads to, and of the variables that decide what a server reports, such as `VIRTUAL_ENV` and `RUSTFLAGS`. Two clients that only differ in other ways share a server. It is computed again after a minute.
+The toolchain is a hash (`toolchain_id` in `src/daemon/registry.rs`) of the language servers and programs such as `python`, `node` and `cargo` that the `PATH` of the client leads to, and of the variables that decide what a server reports, such as `VIRTUAL_ENV` and `RUSTFLAGS`. Clients before 0.8.0 do not send their variables and get those of the daemon, so they never share a server with newer ones. Two clients that only differ in other ways share a server. It is computed again after a minute.
 
 A linked worktree may be inside of the main checkout. Its files belong to its own sessions only: the watcher, checks of a directory and the stored diagnostics of the main checkout leave them out.
 
 `src/daemon/server/pool.rs` keeps at most six sessions (`FASTLSP_MAX_SERVERS`) and evicts the least recently used one. Every request holds a lease on its session, and a session with leases is never evicted, so there can be more than six for a while. Concurrent requests for the same new workspace share one start, and a slow start does not hold up other workspaces. A session is replaced when its server exits, the git branch or a `tsconfig.json` changes, or it is not known which files changed. A request that fails because the server died is repeated once on a new session, unless it was stopped for its use of memory.
 
-**Hung servers.** After a request that timed out or was abandoned after five seconds or more, and after a check that is not complete, `src/lsp/client.rs` sends the server a request that it has to reject. If the server says nothing at all for half of the time that a request may take, 60 seconds by default, it is ended, and so is a server that does not read a message for that long. A server that is merely busy has that much time, because Pyright does not answer while it analyzes a large file. Messages to a server are written by a task of their own, so an abandoned request never leaves half a message behind.
+**Hung servers.** After a request that timed out or was abandoned, and after a check that is not complete, `src/lsp/client.rs` sends the server a request that it has to reject. If the server says nothing at all until five seconds after it was asked, it is ended, and requests that came later are repeated on a new one. Two things give it more time, namely half of the time that a request may take, which is 60 seconds by default:
+
+- An older request still waits for it. A client that gives up early must not end what others wait for.
+- It replaces a server that was hung, and has not answered anything yet. Pyright says nothing while it analyzes a large file, and would otherwise be replaced over and over.
+
+A server that leaves a message unread for the longer time is ended even if it is not silent. Messages to a server are written by a task of their own, so an abandoned request never leaves half a message behind.
+
+**Watched files.** `src/daemon/sync.rs` collects the changes of a workspace until the next request passes them on. When a directory is moved away, no platform says what was in it, so `src/daemon/listing.rs` keeps the names of all files, and each one is reported as deleted. If a path is gone that was never listed, or changes were lost, the session is replaced.
 
 `resolve_server` in `src/daemon/registry.rs` chooses the server. Configuration is optional and comes first:
 

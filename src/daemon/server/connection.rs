@@ -219,6 +219,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pings_do_not_wait_for_other_requests() {
+        const REQUESTS: u64 = 10 * MAX_CONNECTION_REQUESTS as u64;
+        let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
+        let mut client = connect(&state).await;
+        for id in 0..REQUESTS {
+            send(&mut client, id, "lsp/check", json!({})).await;
+        }
+        send(&mut client, REQUESTS, PING_METHOD, json!({})).await;
+        let mut answered = 0;
+        loop {
+            let response: IpcResponse = read_frame(&mut client).await.unwrap().unwrap();
+            if response.id == REQUESTS {
+                break;
+            }
+            answered += 1;
+        }
+        assert!(answered < REQUESTS / 2, "{answered} requests came first");
+    }
+
+    #[tokio::test]
     async fn requests_are_only_cancelled_by_their_own_connection() {
         let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
         let mut ours = connect(&state).await;

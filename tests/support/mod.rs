@@ -388,11 +388,28 @@ impl Daemon {
         method: &str,
         params: Value,
     ) -> tokio::task::JoinHandle<IpcResponse> {
-        let state = Arc::clone(&self.state);
-        let request = IpcRequest {
+        self.send(IpcRequest {
             client_path: client_path.map(|path| path.display().to_string()),
             ..IpcRequest::new(1, method, params)
-        };
+        })
+    }
+
+    /// Sends a request about `file` in the background, after `change` has added what else a client
+    /// may say in it.
+    pub fn start_as(
+        &self,
+        method: &str,
+        file: &Path,
+        change: impl FnOnce(&mut IpcRequest),
+    ) -> tokio::task::JoinHandle<IpcResponse> {
+        let params = json!({ "file": file, "workspace_root": file.parent() });
+        let mut request = IpcRequest::new(1, method, params);
+        change(&mut request);
+        self.send(request)
+    }
+
+    fn send(&self, request: IpcRequest) -> tokio::task::JoinHandle<IpcResponse> {
+        let state = Arc::clone(&self.state);
         self.runtime
             .spawn(async move { state.handle_rpc(request).await })
     }
@@ -604,8 +621,16 @@ impl Mcp {
     }
 
     pub fn finish(mut self) {
-        drop(self.stdin);
+        drop(self.stdin.take());
         assert!(self.child.wait().expect("wait for mcp").success());
+    }
+}
+
+impl Drop for Mcp {
+    /// Calls in progress would be repeated on a daemon that nobody stops after the test.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -680,6 +705,7 @@ pub mod fake_server {
             state,
             instance: 0,
             pulls: 0,
+            held: Vec::new(),
         };
 
         let mut stdin = BufReader::new(std::io::stdin());
@@ -729,6 +755,8 @@ pub mod fake_server {
         /// One-based count of servers started in this workspace so far.
         instance: usize,
         pulls: usize,
+        /// Requests that get no answer until the server is told to stop.
+        held: Vec<Value>,
     }
 
     impl FakeServer {
@@ -760,6 +788,20 @@ pub mod fake_server {
                 let language = document["languageId"].as_str().unwrap_or_default();
                 let entry = format!("{method} {name} {language}");
                 self.append("documents", entry.trim_end());
+            }
+
+            // Like real servers, which reject what they have not finished.
+            if self.behavior == "rejects-at-shutdown" {
+                if self.instance == 1 && self.state.join(method.replace('/', "-")).exists() {
+                    self.held.push(id.clone());
+                    return;
+                }
+                if method == "shutdown" {
+                    for id in self.held.drain(..) {
+                        let error = json!({ "code": -32800, "message": "cancelled by shutdown" });
+                        send(&json!({ "jsonrpc": "2.0", "id": id, "error": error }));
+                    }
+                }
             }
 
             match method {
@@ -800,6 +842,7 @@ pub mod fake_server {
                             | "rechecks"
                             | "analyzes-text"
                             | "compiles"
+                            | "rejects-at-shutdown"
                     );
                     let name = match self.behavior.as_str() {
                         "compiles" => "rust-analyzer",
@@ -927,6 +970,10 @@ pub mod fake_server {
                     hint["code"] = json!("inactive-code");
                     respond(id, json!({ "kind": "full", "items": [hint] }));
                 }
+                "textDocument/diagnostic" if self.behavior == "rejects-at-shutdown" => {
+                    let text = format!("pulled from server {}", self.instance);
+                    respond(id, json!({ "kind": "full", "items": [diagnostic(&text)] }));
+                }
                 "textDocument/diagnostic" => {
                     respond(id, json!({ "kind": "full", "items": [] }));
                 }
@@ -943,6 +990,24 @@ pub mod fake_server {
                     }
                 }
                 "textDocument/references" if self.loads() => respond(id, self.references(uri)),
+                "textDocument/hover" if self.behavior == "rejects-at-shutdown" => {
+                    let contents = format!("hover from server {}", self.instance);
+                    respond(id, json!({ "contents": contents }));
+                }
+                "textDocument/documentSymbol" | "textDocument/references"
+                    if self.behavior == "rejects-at-shutdown" =>
+                {
+                    let mut found = json!({
+                        "name": "a",
+                        "kind": 12,
+                        "range": range(0),
+                        "selectionRange": range(0)
+                    });
+                    if method == "textDocument/references" {
+                        found = json!({ "uri": uri, "range": range(0) });
+                    }
+                    respond(id, json!([found]));
+                }
                 "textDocument/references" | "textDocument/definition"
                     if self.behavior == "points-elsewhere" =>
                 {
@@ -1127,6 +1192,7 @@ pub mod fake_server {
                 state: self.state.clone(),
                 instance: self.instance,
                 pulls: self.pulls,
+                held: Vec::new(),
             };
             std::thread::spawn(move || {
                 waiting.await_signal("finish-indexing");
@@ -1162,6 +1228,7 @@ pub mod fake_server {
                 }
                 // Like a server that has not got to the file yet.
                 "loads" => {}
+                "rejects-at-shutdown" => {}
                 "reads-once" => notify(
                     "textDocument/publishDiagnostics",
                     json!({ "uri": uri, "diagnostics": [] }),

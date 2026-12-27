@@ -1,6 +1,6 @@
 //! Pool of warm language server sessions with LRU and idle eviction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -110,6 +110,8 @@ pub(super) struct SessionPool {
     pub(super) slots: HashMap<SessionKey, Arc<SessionSlot>>,
     /// Use order of the sessions that finished starting.
     pub(super) lru: WorkspaceLru<SessionKey>,
+    /// Keys whose latest server was ended because it was hung, until another one is started.
+    pub(super) hung: HashSet<SessionKey>,
     /// Set on shutdown, after which no session is started anymore.
     pub(super) closed: bool,
 }
@@ -119,13 +121,18 @@ impl SessionPool {
         Self {
             slots: HashMap::new(),
             lru: WorkspaceLru::new(max_workspaces),
+            hung: HashSet::new(),
             closed: false,
         }
     }
 
     pub(super) fn remove(&mut self, key: &SessionKey) -> Option<Arc<WorkspaceSession>> {
         self.lru.remove(key);
-        ready_session(&*self.slots.remove(key)?).cloned()
+        let session = ready_session(&*self.slots.remove(key)?).cloned()?;
+        if session.client.is_hung() {
+            self.hung.insert(key.clone());
+        }
+        Some(session)
     }
 
     /// Removes the least recently used sessions above the limit, except those in use.

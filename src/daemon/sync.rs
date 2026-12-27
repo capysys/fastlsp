@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::files::read_source_text;
+use crate::daemon::listing::{Entry, Gone, Listing};
 use crate::daemon::root::{
     is_linked_worktree, is_source_in_output, leads_off_disk, off_disk_error, Language,
 };
@@ -437,29 +437,15 @@ impl PendingChanges {
         }
     }
 
+    fn is_gone(&self, path: &Path) -> bool {
+        self.by_path.get(path).is_some_and(|change| change.is_gone)
+    }
+
     /// Records that some changes are not known.
     fn overflow(&mut self) {
         // An incomplete list is useless, so do not keep the memory either.
         self.overflowed = true;
         self.by_path = BTreeMap::new();
-    }
-
-    /// Returns true if `path`, which is gone, may have been a directory whose files are gone as
-    /// well without having been reported.
-    fn may_hide_files(&self, path: &Path) -> bool {
-        let is_known = self.by_path.get(path).is_some_and(|change| change.is_new);
-        let is_dotfile = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-        if is_known || is_dotfile || path.extension().is_some() {
-            return false;
-        }
-        // Deleting a directory reports its files first.
-        !self
-            .by_path
-            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
-            .take_while(|(other, _)| other.starts_with(path))
-            .any(|(_, change)| change.is_gone)
     }
 }
 
@@ -469,8 +455,7 @@ pub enum DirectoryChange {
     /// Created, or moved here from elsewhere.
     Created(PathBuf),
     Changed(PathBuf),
-    Deleted(PathBuf),
-    /// No longer here. If it was a directory, nothing is said about what was in it.
+    /// Deleted or moved away. If it was a directory, nothing is said about what was in it.
     Gone(PathBuf),
     /// Changes were not reported, or will not be from now on.
     Lost,
@@ -479,89 +464,185 @@ pub enum DirectoryChange {
 /// How long the answer to whether a directory is a linked worktree is reused.
 const WORKTREE_CACHE_AGE: Duration = Duration::from_secs(1);
 
+/// Number of files and directories above which the rest of a workspace is not listed. If anything
+/// there is deleted, the language server has to load the workspace again.
+const MAX_LISTED_PATHS: usize = 500_000;
+
 /// Turns the changes in `root` into pending changes of files.
 struct ChangeRecorder {
     root: PathBuf,
     pending: Arc<Mutex<PendingChanges>>,
+    listing: Arc<Mutex<Listing>>,
     worktrees: HashMap<PathBuf, bool>,
     worktrees_read_at: Instant,
 }
 
 impl ChangeRecorder {
     fn on_change(&mut self, change: DirectoryChange) {
-        let (path, change_type) = match change {
-            DirectoryChange::Created(path) => (path, FileChangeType::Created),
-            DirectoryChange::Changed(path) => (path, FileChangeType::Changed),
-            DirectoryChange::Deleted(path) => (path, FileChangeType::Deleted),
-            DirectoryChange::Gone(path) => {
-                if self.is_ignored(&path) {
-                    return;
+        match change {
+            DirectoryChange::Created(path) => self.on_created(path),
+            DirectoryChange::Changed(path) => {
+                if !self.is_foreign(&path) && !is_output(&self.root, &path) {
+                    lock(&self.pending).record(path, FileChangeType::Changed);
                 }
-                let mut pending = lock(&self.pending);
-                if pending.may_hide_files(&path) {
-                    pending.overflow();
-                }
-                pending.record(path, FileChangeType::Deleted);
-                return;
             }
-            DirectoryChange::Lost => {
-                lock(&self.pending).overflow();
-                return;
-            }
-        };
-        if self.is_ignored(&path) {
+            DirectoryChange::Gone(path) => self.on_gone(path),
+            DirectoryChange::Lost => lock(&self.pending).overflow(),
+        }
+    }
+
+    fn on_created(&mut self, path: PathBuf) {
+        if self.is_foreign(&path) {
             return;
         }
-        let is_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
-        // The files in a directory that was moved here are not reported on their own.
-        if change_type == FileChangeType::Created && is_dir(&path) {
-            self.record_files_below(&path);
-        }
-        lock(&self.pending).record(path, change_type);
-    }
-
-    fn record_files_below(&mut self, dir: &Path) {
-        let mut dirs = vec![dir.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            // A directory that is gone again is reported by itself.
-            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if self.is_ignored(&path) {
-                    continue;
-                }
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    dirs.push(path);
-                    continue;
-                }
-                let mut pending = lock(&self.pending);
-                pending.record(path, FileChangeType::Created);
-                if pending.overflowed {
-                    return;
-                }
+        match fs::symlink_metadata(&path).map(|found| found.file_type()) {
+            Ok(kind) if !kind.is_dir() => {
+                let entry = entry_for(&self.root, &path, kind);
+                lock(&self.listing).add(&path, entry);
+            }
+            Ok(_) => {
+                // The files in a directory that was moved here are not reported on their own.
+                let pending = &self.pending;
+                list_below(&self.root, &self.listing, &path, true, |file| {
+                    let mut pending = lock(pending);
+                    pending.record(file, FileChangeType::Created);
+                    !pending.overflowed
+                });
+            }
+            // Gone again. If it was a directory, all that is known of it was reported.
+            Err(_) => {
+                let mut listing = lock(&self.listing);
+                listing.add_dir(&path);
+                listing.mark_listed(&path);
             }
         }
+        if !is_output(&self.root, &path) {
+            lock(&self.pending).record(path, FileChangeType::Created);
+        }
     }
 
-    fn is_ignored(&mut self, path: &Path) -> bool {
-        if should_ignore_watched_path(&self.root, path) {
+    fn on_gone(&mut self, path: PathBuf) {
+        if self.is_foreign(&path) {
+            return;
+        }
+        let gone = lock(&self.listing).remove(&path);
+        let mut pending = lock(&self.pending);
+        match gone {
+            Gone::Ignored => return,
+            Gone::Known(files) => {
+                for file in files {
+                    pending.record(file, FileChangeType::Deleted);
+                }
+            }
+            // Some platforms report the end of a directory twice.
+            Gone::Unknown if pending.is_gone(&path) => {}
+            Gone::Unknown => pending.overflow(),
+        }
+        if !is_output(&self.root, &path) {
+            pending.record(path, FileChangeType::Deleted);
+        }
+    }
+
+    /// Returns true for what belongs to dependencies, tools or another worktree.
+    fn is_foreign(&mut self, path: &Path) -> bool {
+        if is_in_ignored_dir(&self.root, path) {
             return true;
         }
         if self.worktrees_read_at.elapsed() > WORKTREE_CACHE_AGE {
             self.worktrees.clear();
             self.worktrees_read_at = Instant::now();
         }
-        let (root, worktrees) = (&self.root, &mut self.worktrees);
+        let (root, worktrees, listing) = (&self.root, &mut self.worktrees, &self.listing);
         path.ancestors().take_while(|dir| dir != root).any(|dir| {
             if let Some(known) = worktrees.get(dir) {
                 return *known;
             }
             let is_worktree = is_linked_worktree(dir);
+            if is_worktree {
+                // Its files are of no concern even while it is being deleted, `.git` first.
+                lock(listing).ignore(dir);
+            }
             // Files are not asked about again, and there are many of them.
             if dir != path {
                 worktrees.insert(dir.to_path_buf(), is_worktree);
             }
             is_worktree
         })
+    }
+}
+
+/// Lists `start` and everything below it, and calls `on_file` for the files that matter until it
+/// returns false. If `is_new`, changes made since are reported as well.
+fn list_below(
+    root: &Path,
+    listing: &Mutex<Listing>,
+    start: &Path,
+    is_new: bool,
+    mut on_file: impl FnMut(PathBuf) -> bool,
+) {
+    let mut dirs = vec![start.to_path_buf()];
+    lock(listing).add_dir(start);
+    while let Some(dir) = dirs.pop() {
+        if !is_new && lock(listing).len() > MAX_LISTED_PATHS {
+            return;
+        }
+        let entries = fs::read_dir(&dir).and_then(|entries| {
+            entries
+                .map(|entry| entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        let Ok(entries) = entries else {
+            // If it is gone again already, all that is known of it was reported.
+            if is_new {
+                lock(listing).mark_listed(&dir);
+            }
+            continue;
+        };
+        let has_git_file = entries.iter().any(|(path, _)| path.ends_with(".git"));
+        if dir != root && has_git_file && is_linked_worktree(&dir) {
+            lock(listing).ignore(&dir);
+            continue;
+        }
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|(path, _)| !is_in_ignored_dir(root, path))
+            .map(|(path, kind)| {
+                let entry = (!kind.is_dir()).then(|| entry_for(root, &path, kind));
+                (path, entry)
+            })
+            .collect();
+        {
+            let mut listing = lock(listing);
+            for (path, entry) in &entries {
+                match entry {
+                    Some(entry) => listing.add(path, *entry),
+                    None => listing.add_dir(path),
+                }
+            }
+            listing.mark_listed(&dir);
+        }
+        for (path, entry) in entries {
+            match entry {
+                None => dirs.push(path),
+                Some(Entry::Ignored) => {}
+                Some(Entry::File | Entry::Link) => {
+                    if !on_file(path) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns how to list `path`, which is not a directory.
+fn entry_for(root: &Path, path: &Path, kind: fs::FileType) -> Entry {
+    if is_output(root, path) {
+        Entry::Ignored
+    } else if kind.is_symlink() && !leads_off_disk(path, root) && path.is_dir() {
+        Entry::Link
+    } else {
+        Entry::File
     }
 }
 
@@ -586,14 +667,18 @@ impl WorkspaceWatcher {
 
     fn with_capacity(root: &Path, capacity: usize) -> Result<Self> {
         let pending = Arc::new(Mutex::new(PendingChanges::new(capacity)));
+        let listing = Arc::new(Mutex::new(Listing::default()));
         let recorder = ChangeRecorder {
             root: root.to_path_buf(),
             pending: Arc::clone(&pending),
+            listing: Arc::clone(&listing),
             worktrees: HashMap::new(),
             worktrees_read_at: Instant::now(),
         };
         let source = watch_directory(root, recorder)
             .map_err(|e| FastLspError::Protocol(format!("failed to watch workspace root: {e}")))?;
+        // Only now, so that nothing can change unnoticed after it was listed.
+        list_below(root, &listing, root, false, |_| true);
         Ok(Self {
             _source: source,
             pending,
@@ -634,9 +719,9 @@ impl WorkspaceWatcher {
     }
 }
 
-fn lock(pending: &Mutex<PendingChanges>) -> MutexGuard<'_, PendingChanges> {
-    // Every update leaves the set consistent, so a panic elsewhere does not matter.
-    pending.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every update leaves the contents consistent, so a panic elsewhere does not matter.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(windows)]
@@ -683,7 +768,7 @@ fn directory_changes(event: notify::Result<notify::Event>) -> Vec<DirectoryChang
             }
         },
         EventKind::Modify(_) => DirectoryChange::Changed,
-        EventKind::Remove(_) => DirectoryChange::Deleted,
+        EventKind::Remove(_) => DirectoryChange::Gone,
         _ => return Vec::new(),
     };
     event.paths.into_iter().map(to_change).collect()
@@ -708,11 +793,11 @@ pub fn is_relevant(path: &Path, language: Language) -> bool {
         || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))
 }
 
-/// Returns true for files that tools generate or that belong to dependencies.
+/// Returns true for files in directories that belong to dependencies and tools.
 ///
 /// Only looks at the part of `path` below `root`: the workspace itself may well be in a directory
 /// called `build`.
-fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
+fn is_in_ignored_dir(root: &Path, path: &Path) -> bool {
     const IGNORED_DIRS: &[&str] = &[
         ".git",
         "node_modules",
@@ -722,16 +807,20 @@ fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
         "__pycache__",
         ".next",
     ];
-    /// Contain generated files in most projects, but modules in some.
-    const OUTPUT_DIRS: &[&str] = &["dist", "build"];
+    has_dir(root, path, IGNORED_DIRS)
+}
 
-    let has_dir = |names: &[&str]| {
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        relative
-            .components()
-            .any(|c| c.as_os_str().to_str().is_some_and(|s| names.contains(&s)))
-    };
-    has_dir(IGNORED_DIRS) || (has_dir(OUTPUT_DIRS) && !is_source_in_output(path))
+/// Returns true for files that tools generate, and for the directories they are in. These contain
+/// modules in some projects.
+fn is_output(root: &Path, path: &Path) -> bool {
+    has_dir(root, path, &["dist", "build"]) && !is_source_in_output(path)
+}
+
+fn has_dir(root: &Path, path: &Path, names: &[&str]) -> bool {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative
+        .components()
+        .any(|c| c.as_os_str().to_str().is_some_and(|s| names.contains(&s)))
 }
 
 #[cfg(test)]
@@ -817,10 +906,117 @@ mod tests {
         assert_eq!(changes.get(&moved), Some(&FileChangeType::Created));
         assert!(!watcher.overflowed());
 
-        // What was in there is not known, so the server has to start over.
         fs::rename(root.join("lib"), &source).unwrap();
-        changes_until(&watcher, |_| watcher.overflowed());
-        assert!(watcher.overflowed());
+        let changes = changes_until(&watcher, |changes| changes.contains_key(&moved));
+        assert_eq!(changes.get(&moved), Some(&FileChangeType::Deleted));
+        assert!(!watcher.overflowed());
+    }
+
+    /// Lets `act` move directories out of a watched one that contains `files`, and returns the
+    /// `gone` ones that nobody would hear of.
+    fn unnoticed_after(
+        files: &[&str],
+        gone: &[&str],
+        act: impl FnOnce(&Path, &Path),
+    ) -> Vec<PathBuf> {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let elsewhere = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        act(&root, elsewhere.path());
+        // Reported after everything else.
+        let last = root.join("last.py");
+        fs::write(&last, "").unwrap();
+        let changes = changes_until(&watcher, |changes| {
+            changes.contains_key(&last) || watcher.overflowed()
+        });
+        if watcher.overflowed() {
+            return Vec::new();
+        }
+        let is_known = |path: &PathBuf| changes.get(path) == Some(&FileChangeType::Deleted);
+        gone.iter()
+            .map(|file| root.join(file))
+            .filter(|path| !is_known(path))
+            .collect()
+    }
+
+    #[test]
+    fn files_in_directories_that_are_gone_are_deleted() {
+        for dir in ["lib", "pkg.v1", "app.web", "blog.[id]", ".internal"] {
+            let file = format!("{dir}/deep/a.py");
+            let unnoticed = unnoticed_after(&[&file], &[&file], |root, elsewhere| {
+                fs::rename(root.join(dir), elsewhere.join("moved")).unwrap();
+            });
+            assert!(unnoticed.is_empty(), "moved away: {unnoticed:?}");
+            let unnoticed = unnoticed_after(&[&file], &[&file], |root, _| {
+                fs::rename(root.join(dir), root.join("renamed")).unwrap();
+            });
+            assert!(unnoticed.is_empty(), "renamed: {unnoticed:?}");
+        }
+    }
+
+    #[test]
+    fn deleted_files_do_not_hide_others_that_moved() {
+        let files = ["lib/a.py", "lib/b.py"];
+        let unnoticed = unnoticed_after(&files, &files, |root, elsewhere| {
+            fs::remove_file(root.join("lib/b.py")).unwrap();
+            fs::rename(root.join("lib"), elsewhere.join("lib")).unwrap();
+        });
+        assert!(unnoticed.is_empty(), "{unnoticed:?}");
+    }
+
+    #[test]
+    fn files_in_new_directories_that_are_gone_again_are_deleted() {
+        let unnoticed = unnoticed_after(&[], &["lib/a.py"], |root, elsewhere| {
+            fs::create_dir(root.join("lib")).unwrap();
+            fs::write(root.join("lib/a.py"), "").unwrap();
+            fs::rename(root.join("lib"), elsewhere.join("lib")).unwrap();
+        });
+        assert!(unnoticed.is_empty(), "{unnoticed:?}");
+    }
+
+    /// Or else tools that work with temporary files would make servers start over all the time.
+    #[test]
+    fn deletions_that_are_known_are_no_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["old/deep", "dist/assets", "trees/feature/src"] {
+            let dir = root.join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("LICENSE"), "").unwrap();
+            fs::write(dir.join("index.js"), "").unwrap();
+        }
+        let feature = root.join("trees/feature");
+        fs::write(feature.join(".git"), "gitdir: /repo/.git/worktrees/feature").unwrap();
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        for i in 0..50 {
+            let scratch = root.join(format!("scratch{i}"));
+            fs::create_dir_all(scratch.join("deep")).unwrap();
+            fs::write(scratch.join("deep/lock"), "").unwrap();
+            fs::remove_dir_all(&scratch).unwrap();
+            fs::write(root.join("4913"), "").unwrap();
+            fs::rename(root.join("4913"), root.join("moved")).unwrap();
+            fs::remove_file(root.join("moved")).unwrap();
+        }
+        // Git deletes this file first.
+        fs::remove_file(feature.join(".git")).unwrap();
+        std::thread::sleep(2 * WORKTREE_CACHE_AGE);
+        for dir in ["old", "dist", "trees"] {
+            fs::remove_dir_all(root.join(dir)).unwrap();
+        }
+        let last = root.join("last.py");
+        fs::write(&last, "").unwrap();
+        let changes = changes_until(&watcher, |changes| changes.contains_key(&last));
+        assert!(!watcher.overflowed());
+        let deleted = |path: &str| changes.get(&root.join(path)) == Some(&FileChangeType::Deleted);
+        assert!(deleted("old/deep/index.js"));
+        assert!(!deleted("trees/feature/src/index.js"));
+        assert!(!deleted("dist/assets/index.js"));
     }
 
     #[test]
@@ -1018,7 +1214,8 @@ mod tests {
     #[test]
     fn only_directories_below_the_workspace_are_ignored() {
         let ignored = |root: &str, path: &str| {
-            should_ignore_watched_path(Path::new(root), &Path::new(root).join(path))
+            let (root, path) = (Path::new(root), Path::new(root).join(path));
+            is_in_ignored_dir(root, &path) || is_output(root, &path)
         };
         for root in ["/home/me/app", "/home/me/build/app", "/target/dist/app"] {
             for path in [

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use crate::daemon::sync::{
 use crate::environment::ClientEnv;
 use crate::error::{DaemonError, Result};
 use crate::ipc::IpcRequest;
-use crate::lsp::client::LspClient;
+use crate::lsp::client::{ClientUse, LspClient};
 use crate::lsp::readiness::QueryScope;
 use crate::lsp::uri::path_to_uri;
 
@@ -99,18 +99,25 @@ pub(super) struct WorkspaceSession {
     config_changed_at: Mutex<Option<Instant>>,
     /// Set once the server was told about a change that [`Self::is_config_outdated`] is about.
     config_outdated: AtomicBool,
-    /// Number of [`SessionLease`]s.
-    leases: AtomicUsize,
 }
 
 /// Use of a session by one request. The session is not evicted until all of them are dropped.
-pub(super) struct SessionLease(Arc<WorkspaceSession>);
+pub(super) struct SessionLease {
+    session: Arc<WorkspaceSession>,
+    in_use: ClientUse,
+}
 
 impl SessionLease {
     /// Must only be called for a session in the pool while holding the lock of the pool.
     pub(super) fn new(session: &Arc<WorkspaceSession>) -> Self {
-        session.leases.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(session))
+        Self {
+            session: Arc::clone(session),
+            in_use: session.client.begin_use(),
+        }
+    }
+
+    pub(super) fn since(&self) -> Instant {
+        self.in_use.since()
     }
 }
 
@@ -118,20 +125,14 @@ impl Deref for SessionLease {
     type Target = WorkspaceSession;
 
     fn deref(&self) -> &WorkspaceSession {
-        &self.0
-    }
-}
-
-impl Drop for SessionLease {
-    fn drop(&mut self) {
-        self.0.leases.fetch_sub(1, Ordering::SeqCst);
+        &self.session
     }
 }
 
 impl WorkspaceSession {
     /// Returns true while any request is using this session.
     pub(super) fn is_in_use(&self) -> bool {
-        self.leases.load(Ordering::SeqCst) > 0
+        self.client.is_in_use()
     }
 
     /// Returns why this session can no longer be used, if that is the case.
@@ -414,6 +415,9 @@ impl DaemonState {
             self.logger.clone(),
         )
         .await?;
+        if lock(&self.pool).hung.remove(key) {
+            client.allow_more_time();
+        }
 
         Ok(WorkspaceSession {
             client: Arc::new(client),
@@ -426,7 +430,6 @@ impl DaemonState {
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
             )),
-            leases: AtomicUsize::new(0),
         })
     }
 }

@@ -32,10 +32,30 @@ const TESTS: &[(&str, fn())] = &[
         "requests_survive_that_another_client_stops_the_daemon",
         requests_survive_that_another_client_stops_the_daemon,
     ),
+    (
+        "unfinished_requests_are_not_answered_by_a_server_that_stops",
+        unfinished_requests_are_not_answered_by_a_server_that_stops,
+    ),
     ("hung_servers_are_replaced", hung_servers_are_replaced),
+    (
+        "hung_servers_are_replaced_for_impatient_clients",
+        hung_servers_are_replaced_for_impatient_clients,
+    ),
+    (
+        "impatient_clients_do_not_end_servers_that_others_wait_for",
+        impatient_clients_do_not_end_servers_that_others_wait_for,
+    ),
+    (
+        "servers_that_replace_hung_ones_get_more_time",
+        servers_that_replace_hung_ones_get_more_time,
+    ),
     (
         "servers_that_stop_reading_are_replaced",
         servers_that_stop_reading_are_replaced,
+    ),
+    (
+        "servers_that_stop_reading_are_replaced_for_impatient_clients",
+        servers_that_stop_reading_are_replaced_for_impatient_clients,
     ),
     (
         "requests_fail_within_their_limit",
@@ -66,8 +86,12 @@ const TESTS: &[(&str, fn())] = &[
         servers_get_the_environment_of_their_client,
     ),
     (
-        "impact_knows_edits_made_just_before",
-        impact_knows_edits_made_just_before,
+        "clients_that_send_no_environment_have_servers_of_their_own",
+        clients_that_send_no_environment_have_servers_of_their_own,
+    ),
+    (
+        "impact_learns_of_edits_on_its_own",
+        impact_learns_of_edits_on_its_own,
     ),
     (
         "independent_clients_and_worktrees_do_not_affect_each_other",
@@ -76,8 +100,16 @@ const TESTS: &[(&str, fn())] = &[
 ];
 
 fn main() -> ExitCode {
+    // Something about toolchains that a daemon could pass on from its own environment. This program
+    // is the language server as well, which must not set it.
+    if !std::env::args().any(|arg| arg == "--stdio") {
+        // No other thread is running yet that could read it.
+        std::env::set_var(DAEMON_VARIABLE, "1");
+    }
     support::run(TESTS)
 }
+
+const DAEMON_VARIABLE: &str = "PYTHONSAFEPATH";
 
 const SOURCE: &str = "export const a = 1;\n";
 
@@ -204,13 +236,62 @@ fn requests_survive_that_another_client_stops_the_daemon() {
     mcp.finish();
 }
 
+/// Whatever a server says about a request while it is told to stop is no answer to it.
+fn unfinished_requests_are_not_answered_by_a_server_that_stops() {
+    let ask = |tool: &str, method: &str, arguments: Value, expected: &str| {
+        let workspace = Workspace::new("rejects-at-shutdown");
+        workspace.write("main.ts", SOURCE);
+        workspace.signal(&method.replace('/', "-"));
+        let cli = Cli::new(&workspace);
+        let mut mcp = Mcp::start(&cli);
+        mcp.call("unfinished", tool, arguments);
+        wait_until("the call to be in progress", || workspace.count(method) > 0);
+        assert!(cli.run(&["stop"]).status.success());
+        let response = mcp.receive();
+        assert_eq!(response["result"]["isError"], false, "{tool}: {response}");
+        let text = response["result"]["content"][0]["text"].to_string();
+        assert!(text.contains(expected), "{tool}: {text}");
+        assert!(!text.contains("artial"), "{tool}: {text}");
+        assert_eq!(workspace.count("initialize"), 2, "{tool}");
+        mcp.finish();
+    };
+    let ask = &ask;
+    let symbol = json!({ "file": "main.ts", "symbol": "a" });
+    std::thread::scope(|scope| {
+        for (tool, method, arguments, expected) in [
+            (
+                "check",
+                "textDocument/diagnostic",
+                json!({ "path": "main.ts" }),
+                "pulled from server 2",
+            ),
+            (
+                "context",
+                "textDocument/definition",
+                symbol.clone(),
+                "hover from server 2",
+            ),
+            ("impact", "textDocument/references", symbol, "main.ts"),
+            (
+                "outline",
+                "textDocument/documentSymbol",
+                json!({ "file": "main.ts" }),
+                "a",
+            ),
+        ] {
+            scope.spawn(move || ask(tool, method, arguments, expected));
+        }
+    });
+}
+
 // --- Servers that do not respond -----------------------------------------------
 
 fn hung_servers_are_replaced() {
     let workspace = Workspace::new("hangs-once");
     let file = workspace.write("main.ts", SOURCE);
-    let daemon = Daemon::with_config(impatient());
-    let patience = Duration::from_secs(45);
+    let daemon = Daemon::new();
+    let patience = Duration::from_secs(60);
+    daemon.check(&file);
 
     let first = daemon.start("lsp/outline", outline(&file));
     let first = await_response(&daemon, first, patience);
@@ -219,6 +300,70 @@ fn hung_servers_are_replaced() {
     let second = daemon.start("lsp/outline", outline(&file));
     let second = await_response(&daemon, second, patience);
     result(second);
+    assert_eq!(workspace.count("initialize"), 2);
+}
+
+/// Clients can set a shorter limit than the daemon they use.
+fn hung_servers_are_replaced_for_impatient_clients() {
+    for (limit, attempts) in [(1, 12), (4, 3), (6, 2)] {
+        let workspace = Workspace::new("hangs-once");
+        let file = workspace.write("main.ts", SOURCE);
+        let daemon = Daemon::new();
+        daemon.check(&file);
+        let ask = || {
+            let outline = daemon.start_as("lsp/outline", &file, |request| {
+                request.timeout_ms = Some(limit * 1000);
+            });
+            await_response(&daemon, outline, Duration::from_secs(30)).error
+        };
+        let mut errors = Vec::new();
+        while let Some(error) = ask() {
+            errors.push(error.message);
+            assert!(errors.len() < attempts, "limit {limit}s: {errors:?}");
+        }
+        assert_eq!(workspace.count("initialize"), 2);
+    }
+}
+
+fn impatient_clients_do_not_end_servers_that_others_wait_for() {
+    let workspace = Workspace::new("slow-symbols");
+    let file = workspace.write("main.ts", SOURCE);
+    let daemon = Daemon::new();
+    let patient = daemon.start("lsp/outline", outline(&file));
+    wait_until("the call to be in progress", || {
+        workspace.count("textDocument/documentSymbol") == 1
+    });
+    let impatient = daemon.start_as("lsp/outline", &file, |request| {
+        request.timeout_ms = Some(500);
+    });
+    let response = await_response(&daemon, impatient, Duration::from_secs(10));
+    assert!(response.error.is_some(), "{response:?}");
+    std::thread::sleep(Duration::from_secs(9));
+    workspace.signal("finish-symbols");
+    result(await_response(&daemon, patient, Duration::from_secs(10)));
+    assert_eq!(workspace.count("initialize"), 1);
+}
+
+/// Or else one that is merely slow would never get to finish anything.
+fn servers_that_replace_hung_ones_get_more_time() {
+    let workspace = Workspace::new("slow-symbols");
+    let file = workspace.write("main.ts", SOURCE);
+    let daemon = Daemon::new();
+    let ask = || {
+        let request = daemon.start_as("lsp/outline", &file, |request| {
+            request.timeout_ms = Some(2000);
+        });
+        await_response(&daemon, request, Duration::from_secs(10))
+    };
+    assert!(ask().error.is_some());
+    // Until the first server has been given up.
+    wait_until("another server", || {
+        ask();
+        workspace.count("initialize") == 2
+    });
+    std::thread::sleep(Duration::from_secs(9));
+    workspace.signal("finish-symbols");
+    result(daemon.request("lsp/outline", outline(&file)));
     assert_eq!(workspace.count("initialize"), 2);
 }
 
@@ -232,6 +377,22 @@ fn servers_that_stop_reading_are_replaced() {
     let check = daemon.start_check(&file);
     let response = await_response(&daemon, check, patience);
     let summary = serde_json::from_value(result(response)).expect("summary");
+    assert_eq!(messages(&summary), ["main.ts from server 2"]);
+}
+
+fn servers_that_stop_reading_are_replaced_for_impatient_clients() {
+    let workspace = Workspace::new("stops-reading");
+    let file = workspace.write("main.ts", &SOURCE.repeat(50_000));
+    let daemon = Daemon::new();
+    let check = || {
+        let check = daemon.start_as("lsp/check", &file, |request| {
+            request.timeout_ms = Some(6000);
+        });
+        await_response(&daemon, check, Duration::from_secs(30))
+    };
+    let error = check().error.expect("the server is stuck").message;
+    assert!(error.contains("timed out"), "{error}");
+    let summary = serde_json::from_value(result(check())).expect("summary");
     assert_eq!(messages(&summary), ["main.ts from server 2"]);
 }
 
@@ -431,29 +592,40 @@ fn servers_get_the_environment_of_their_client() {
     assert_eq!(workspace.count("initialize"), 3);
 }
 
+/// Those of an older version, which get the variables of the daemon.
+fn clients_that_send_no_environment_have_servers_of_their_own() {
+    let workspace = Workspace::python("echo");
+    let file = workspace.write("main.py", "a = 1\n");
+    let daemon = Daemon::new();
+    let check = |env: Option<fastlsp::environment::ClientEnv>| {
+        let request = daemon.start_as("lsp/check", &file, |request| request.client_env = env);
+        let response = await_response(&daemon, request, Duration::from_secs(45));
+        let summary = serde_json::from_value(result(response)).expect("summary");
+        let has_variable = workspace.state("environment").contains(DAEMON_VARIABLE);
+        (messages(&summary).join(", "), has_variable)
+    };
+    let from = |server: u32| format!("main.py from server {server}");
+    assert_eq!(check(None), (from(1), true));
+    assert_eq!(check(Some(Default::default())), (from(2), false));
+    assert_eq!(check(None).0, from(1));
+}
+
 // --- Changes -------------------------------------------------------------------
 
-fn impact_knows_edits_made_just_before() {
+/// Not always at once: nothing says how long the operating system takes to report an edit.
+fn impact_learns_of_edits_on_its_own() {
     let workspace = Workspace::new("echo");
     let file = workspace.write("main.ts", SOURCE);
     let daemon = Daemon::new();
     daemon.check(&file);
-    let rounds = 20;
-    let mut late = 0;
-    for round in 0..rounds {
+    for round in 0..5 {
+        let before = workspace.count("workspace/didChangeWatchedFiles");
         workspace.write("other.ts", &format!("export const b = {round};\n"));
-        daemon.expect_ok("lsp/impact", json!({ "file": file, "symbol": "a" }));
-        let log = workspace.state("received");
-        let told = log
-            .lines()
-            .rev()
-            .skip_while(|line| *line != "textDocument/references")
-            .skip(1)
-            .take_while(|line| *line != "textDocument/references")
-            .any(|line| line == "workspace/didChangeWatchedFiles");
-        late += usize::from(!told);
+        wait_until("the server to be told", || {
+            daemon.expect_ok("lsp/impact", json!({ "file": file, "symbol": "a" }));
+            workspace.count("workspace/didChangeWatchedFiles") > before
+        });
     }
-    assert_eq!(late, 0, "of {rounds} edits were unknown to the server");
 }
 
 // --- Everything together ---------------------------------------------------------
