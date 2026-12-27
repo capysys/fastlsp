@@ -65,11 +65,19 @@ fn numbered_backup_path(path: &Path, number: usize) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Keeps what was written to a file that did not exist before. Without this record, a file that
+/// the user has written with the same content could not be told from one to delete.
+fn creation_record(path: &Path) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_os_string();
+    name.push(".fastlsp.created");
+    PathBuf::from(name)
+}
+
 /// Applies `edit` to the file at `path`, or takes it back.
 ///
 /// What was in the file is kept in a backup, and no backup is ever overwritten. If the file has
-/// not been changed since the installation, uninstalling restores its original bytes. With
-/// `dry_run`, only returns what would happen.
+/// not been changed since the installation, uninstalling restores its original bytes, or deletes
+/// it if the installation has created it. With `dry_run`, only returns what would happen.
 pub fn apply_edit(
     path: &Path,
     edit: &FileEdit,
@@ -91,17 +99,37 @@ pub fn apply_edit(
         return Ok(ConfigUpdate::unchanged());
     }
 
+    let record = creation_record(path);
+    let created = fs::read_to_string(&record).ok();
+    let is_as_created = existed && created.as_ref() == Some(&current);
+
     if uninstall {
-        if let Some(original) = find_original(path, &current, edit)? {
+        let original = match &created {
+            Some(_) if is_as_created => Some(Original::Missing),
+            // There is nothing to go back to, but the user has changed the file.
+            Some(_) => None,
+            None => find_original(path, &current, edit)?,
+        };
+        if let Some(original) = original {
             let (text, backup) = match original {
                 Original::Missing => (None, None),
-                Original::Backup(text, backup) => (Some(text), Some(backup)),
+                Original::Backup {
+                    text,
+                    backup,
+                    is_exact: true,
+                } => (Some(text), Some(backup)),
+                Original::Backup { text, .. } => {
+                    (Some(text), Some(back_up(path, &current, dry_run)?))
+                }
             };
             let diff = render_unified_diff(path, true, &current, text.as_deref().unwrap_or(""));
             if !dry_run {
                 match &text {
                     Some(text) => fs::write(path, text)?,
-                    None => fs::remove_file(path)?,
+                    None => {
+                        fs::remove_file(path)?;
+                        fs::remove_file(&record)?;
+                    }
                 }
             }
             return Ok(ConfigUpdate {
@@ -127,6 +155,12 @@ pub fn apply_edit(
         if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
+        if !uninstall && (!existed || is_as_created) {
+            fs::write(&record, &updated)?;
+        } else if created.is_some() {
+            // The file has become one of the user.
+            fs::remove_file(&record)?;
+        }
         fs::write(path, updated)?;
     }
     Ok(ConfigUpdate {
@@ -139,27 +173,36 @@ pub fn apply_edit(
 enum Original {
     /// There was no file.
     Missing,
-    Backup(String, PathBuf),
+    Backup {
+        text: String,
+        backup: PathBuf,
+        /// The file is exactly what the current version makes of `text`.
+        is_exact: bool,
+    },
 }
 
 /// Finds out what `path` contained before the installation, if nothing but that has changed it.
 fn find_original(path: &Path, current: &str, edit: &FileEdit) -> Result<Option<Original>> {
     // An older version may have added something else, which then differs from what is added now.
-    let (current, _) = (edit.add)(current)?;
-    let leads_here = |text: &str| -> bool {
-        let is_original = (edit.remove)(text).is_ok_and(|(_, has_edit)| !has_edit);
-        is_original && (edit.add)(text).is_ok_and(|(edited, _)| edited == current)
+    let (installed, _) = (edit.add)(current)?;
+    let is_original = |text: &str| (edit.remove)(text).is_ok_and(|(_, has_edit)| !has_edit);
+    // Only the latest one was there before this installation. Earlier ones may differ from it in
+    // nothing but their format. Whoever cannot be read as text was never edited.
+    let latest = backups(path)
+        .filter_map(|(backup, text)| Some((backup, text.ok()?)))
+        .filter(|(_, text)| is_original(text))
+        .last();
+    let Some((backup, text)) = latest else {
+        return Ok(None);
     };
-    for (backup, text) in backups(path) {
-        // Whoever cannot be read as text was never edited.
-        let Ok(text) = text else {
-            continue;
-        };
-        if leads_here(&text) {
-            return Ok(Some(Original::Backup(text, backup)));
-        }
-    }
-    Ok(leads_here("").then_some(Original::Missing))
+    let Ok((edited, _)) = (edit.add)(&text) else {
+        return Ok(None);
+    };
+    Ok((edited == installed).then(|| Original::Backup {
+        text,
+        backup,
+        is_exact: edited == current,
+    }))
 }
 
 /// Returns the existing backups of `path` and what they contain.
@@ -173,14 +216,18 @@ fn backups(path: &Path) -> impl Iterator<Item = (PathBuf, io::Result<String>)> +
         })
 }
 
-/// Keeps a copy of `path`, unless there is one already, and returns where it is.
+/// Keeps a copy of `path`, unless the latest backup is one, and returns where it is.
 fn back_up(path: &Path, current: &str, dry_run: bool) -> Result<PathBuf> {
     let mut count = 0;
+    let mut latest = None;
     for (backup, text) in backups(path) {
-        if text.is_ok_and(|text| text == current) {
+        latest = Some((backup, text));
+        count += 1;
+    }
+    if let Some((backup, Ok(text))) = latest {
+        if text == current {
             return Ok(backup);
         }
-        count += 1;
     }
     if count == MAX_BACKUPS {
         let reason = format!("too many backups of {}", path.display());
@@ -261,8 +308,80 @@ mod tests {
                 assert_eq!(action(apply(&path, false)), ConfigAction::Created);
                 assert_eq!(action(apply(&path, true)), ConfigAction::Restored);
                 assert!(!path.exists());
+                assert!(!creation_record(&path).exists());
+            }
+            // The record does not outlast the file, which the user may write anew.
+            apply(&path, false).unwrap();
+            let own = format!("{}\n", fs::read_to_string(&path).unwrap());
+            fs::write(&path, &own).unwrap();
+            assert_eq!(action(apply(&path, true)), ConfigAction::Removed);
+            assert!(path.exists() && !creation_record(&path).exists());
+            assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), own);
+        }
+    }
+
+    /// Uninstalling replaces the whole entry, with everything that the user has added to it.
+    #[test]
+    fn changed_entries_are_kept_in_a_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("file");
+        fs::write(&path, "{\"a\":1}").unwrap();
+        JSON(&path, false).unwrap();
+        let changed = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"fastlsp\",", "\"/opt/fastlsp\",");
+        fs::write(&path, &changed).unwrap();
+        let restored = JSON(&path, true).unwrap();
+        assert_eq!(restored.action, ConfigAction::Restored);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        let kept = restored.backup.unwrap();
+        assert_eq!(fs::read_to_string(kept).unwrap(), changed);
+    }
+
+    /// The user has added the entry, so the file is no trace of an installation.
+    #[test]
+    fn files_that_were_not_created_here_are_never_deleted() {
+        let custom =
+            "{\"mcpServers\": {\"fastlsp\": {\"command\": \"/opt/fastlsp\", \"env\": {}}}}";
+        let own = "[mcp_servers.fastlsp]\ncommand = \"fastlsp\"\nargs = [\"mcp\"]\n# Mine\n";
+        let mut files = vec![(JSON, custom.to_string()), (TOML, own.to_string())];
+        for apply in [JSON, TOML, RULES] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("file");
+            apply(&path, false).unwrap();
+            files.push((apply, fs::read_to_string(&path).unwrap()));
+        }
+        for (apply, text) in files {
+            for installed in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let path = tmp.path().join("file");
+                fs::write(&path, &text).unwrap();
+                if installed {
+                    apply(&path, false).unwrap();
+                }
+                assert_eq!(action(apply(&path, true)), ConfigAction::Removed, "{text}");
+                assert!(!fs::read_to_string(&path).unwrap().contains("fastlsp"));
+                assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), text);
             }
         }
+    }
+
+    #[test]
+    fn the_latest_original_is_restored() {
+        let originals = ["{\"a\":1}", "{\n  \"a\": 1\n}", "{ \"a\": 1 }", "{\"a\":1}"];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("file");
+        for original in originals {
+            fs::write(&path, original).unwrap();
+            JSON(&path, false).unwrap();
+            assert_eq!(action(JSON(&path, true)), ConfigAction::Restored);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        // Without a file, there is nothing to restore.
+        fs::remove_file(&path).unwrap();
+        JSON(&path, false).unwrap();
+        assert_eq!(action(JSON(&path, true)), ConfigAction::Restored);
+        assert!(!path.exists());
     }
 
     #[test]

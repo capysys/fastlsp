@@ -1,7 +1,7 @@
 //! Answers `check` for Rust with runs of Cargo that belong to the daemon instead of a language
 //! server, and shares each of them between the requests that can use it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -16,7 +16,10 @@ use super::{lock, DaemonState};
 use crate::daemon::cargo::{run_check, CargoReport, CargoRun};
 use crate::daemon::files::{read_source_text, read_text_within};
 use crate::daemon::registry::{load_repo_config, load_user_config, tool_command};
-use crate::daemon::root::{enclosing_checkout, resolve_workspace_root, Language, WorkspaceKey};
+use crate::daemon::root::{
+    confine_path_to_workspace, enclosing_checkout, language_root, resolve_workspace_root, Language,
+    WorkspaceKey,
+};
 use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticsSummary, QueryTarget};
@@ -33,12 +36,44 @@ pub(super) type CargoReports = Mutex<HashMap<(SessionKey, bool), Slot>>;
 
 /// What is asked about a file or directory of a Cargo project.
 pub(super) struct CompilerQuery {
+    pub(super) workspace_root: PathBuf,
     pub(super) project: WorkspaceKey,
     /// Confined to the workspace.
     pub(super) file: PathBuf,
     /// The directory in question, or `None` if it is only about `file`.
     pub(super) directory: Option<PathBuf>,
     pub(super) whole_workspace: bool,
+    /// All files that the result has to cover. `None` if the client does not name them.
+    pub(super) files: Option<Vec<PathBuf>>,
+}
+
+impl CompilerQuery {
+    /// Rejects files outside of the workspace, and reports mistakes in the `fastlsp.toml` of
+    /// every project that the query is about. They say nothing about Cargo, but the other tools
+    /// do the same.
+    fn verify(&self) -> Result<()> {
+        let global = load_user_config()?;
+        let dirs: BTreeSet<&Path> = self
+            .files
+            .iter()
+            .flatten()
+            .filter_map(|file| file.parent())
+            .chain(self.directory.as_deref())
+            .collect();
+        let mut roots = BTreeSet::from([self.project.manifest_root.clone()]);
+        for dir in dirs {
+            match confine_path_to_workspace(dir, &self.workspace_root) {
+                Ok(dir) => roots.insert(language_root(&dir, Language::Rust)),
+                // Deleted in the meantime, so that its files are not covered.
+                Err(FastLspError::FileNotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
+        }
+        for root in roots {
+            load_repo_config(&root, &global)?;
+        }
+        Ok(())
+    }
 }
 
 impl DaemonState {
@@ -49,6 +84,10 @@ impl DaemonState {
         client: &ClientContext,
     ) -> Result<DiagnosticsSummary> {
         let deadline = Instant::now() + self.config.wait_limits.cold_start(Language::Rust);
+        // Not left to the run, which may be that of another request.
+        let query = Arc::new(query);
+        let verified = Arc::clone(&query);
+        run_blocking(move || verified.verify()).await?;
         let package = if query.whole_workspace {
             None
         } else {
@@ -77,9 +116,19 @@ impl DaemonState {
             };
 
             let mut summary = summarize(&report.store, true, target, report.verdict.clone());
-            if summary.is_complete() && !query.whole_workspace && !summary.has_errors() {
-                if let Some(reason) = report.uncovered_reason(&query.file) {
-                    summary.set_verdict(Verdict::partial(reason));
+            if summary.is_complete() {
+                match query.files.clone() {
+                    Some(files) => {
+                        let report = Arc::clone(&report);
+                        let uncovered = run_blocking(move || Ok(report.uncovered(&files))).await?;
+                        if let Some((files, reason)) = uncovered {
+                            summary.set_verdict(Verdict::partial(reason));
+                            summary.uncovered = query.whole_workspace.then_some(files);
+                        }
+                    }
+                    None => summary.set_verdict(Verdict::partial(
+                        "this version of the client does not tell which files it is about",
+                    )),
                 }
             }
             if summary.is_complete() {
@@ -164,8 +213,6 @@ fn prepare_run(
     client: &ClientContext,
 ) -> Result<(CargoRun, PathBuf)> {
     let global = load_user_config()?;
-    // Says nothing about Cargo, but the other tools report mistakes in it, so do the same.
-    load_repo_config(&dir, &global)?;
     let search = client.search_path();
     let cargo = tool_command("cargo", Language::Rust, &dir, &global, &search).ok_or_else(|| {
         FastLspError::ServerNotFound {

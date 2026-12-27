@@ -71,7 +71,7 @@ No diagnostics.
 
 With `--json`, the result has the fields `diagnostics`, `total_count`, `truncated_count`, `overflow_notice`, `status`, `reason`, `scope`, `errors_elsewhere`, `first_error_elsewhere`, `indexing` and `skipped_files`. Each diagnostic has `uri`, `range`, `severity` (`error`, `warning`, `information` or `hint`), `code`, `source` and `message`. Lines and columns in `range` start at 0. Those in text output start at 1.
 
-A directory is checked file by file. If some could not be checked, the status is `partial` and names the reason. For Rust, every check runs `cargo check` for the package of the file, or for the workspace if `PATH` is a directory. Check a directory after changing something that other packages use. A line such as `[note: 2 errors in other files, first [error] ...]` points to errors outside the scope.
+A directory is checked file by file. If some could not be checked, the status is `partial` and names the reason, also if errors were found. For Rust, this includes files that no crate contains or that a `cfg` leaves out, and files that were not compiled because of errors elsewhere. For Rust, every check runs `cargo check` for the package of the file, or for the workspace if `PATH` is a directory. Check a directory after changing something that other packages use. A line such as `[note: 2 errors in other files, first [error] ...]` points to errors outside the scope.
 
 For automatic checks after an edit, `fastlsp hook --file <FILE>` prints its status and the errors of the file:
 

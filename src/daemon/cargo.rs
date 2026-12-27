@@ -24,7 +24,9 @@ use crate::daemon::sync::ContentId;
 use crate::error::Result;
 use crate::ipc::processes::ProcessTree;
 use crate::ipc::MAX_IPC_FRAME_BYTES;
-use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticsStore};
+use crate::lsp::diagnostics::{
+    DiagnosticItem, DiagnosticSeverity, DiagnosticsStore, QueryTarget, UncoveredFiles,
+};
 use crate::lsp::encoding::{Position, Range};
 use crate::lsp::uri::{display_path, path_to_uri};
 use crate::lsp::verdict::Verdict;
@@ -68,6 +70,8 @@ impl CargoRun {
         }
         command
             .args(args)
+            // Otherwise, what is printed for every error looks like a crash of the compiler.
+            .env("CARGO_TERM_VERBOSE", "false")
             .current_dir(display_path(&self.dir))
             .stdin(Stdio::null());
         Command::from(command)
@@ -200,6 +204,11 @@ impl RustcMessage {
         self.level.starts_with("error")
     }
 
+    /// Returns true if the compiler gave up because of a mistake of its own.
+    fn is_crash(&self) -> bool {
+        self.level == "error: internal compiler error"
+    }
+
     fn sums_up(&self) -> bool {
         SUMMARIES
             .iter()
@@ -283,18 +292,6 @@ struct Sources {
     is_incomplete: bool,
 }
 
-impl Sources {
-    fn contains(&self, file: &Path) -> bool {
-        let name = |path: &Path| path.file_name().map(|name| name.to_ascii_lowercase());
-        self.paths.contains(file)
-            || self
-                .paths
-                .iter()
-                .filter(|path| name(path) == name(file))
-                .any(|path| is_file_on_disk(path) && canonicalize_best_effort(path) == file)
-    }
-}
-
 /// Runs Cargo to the end, or until this is dropped.
 pub async fn run_check(
     run: &CargoRun,
@@ -365,6 +362,9 @@ async fn run_to_end(run: &CargoRun, logger: &FileLogger) -> Result<RunOutput> {
                 .take(MAX_LOG_BYTES)
                 .read_to_end(&mut log)
                 .await?;
+            if log.len() as u64 == MAX_LOG_BYTES {
+                log.extend_from_slice(b"\nerror: cargo has printed too much to find out why");
+            }
             // Cargo would wait forever for somebody to read the rest.
             tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
         }
@@ -410,6 +410,7 @@ impl CargoReport {
         let mut manifests = HashSet::from([root.join("Cargo.toml")]);
         let mut broken_packages = HashSet::new();
         let mut unlocated = None;
+        let mut crash = None;
         let mut finished = None;
         let mut by_uri: HashMap<String, Vec<DiagnosticItem>> = HashMap::new();
         let mut uris = SourceUris::default();
@@ -424,6 +425,9 @@ impl CargoReport {
                     let package = manifest_path.parent().unwrap_or(&root);
                     if message.is_error() {
                         broken_packages.insert(package.to_path_buf());
+                    }
+                    if message.is_crash() {
+                        crash.get_or_insert_with(|| message.message.clone());
                     }
                     match uris.locate(&message, target.working_dir(&root, package)) {
                         Some(item) => by_uri.entry(item.uri.clone()).or_default().push(item),
@@ -467,14 +471,25 @@ impl CargoReport {
             Verdict::partial(format!(
                 "the compiler reports a problem without a location in the project: {message}"
             ))
-        } else if output.succeeded && finished == Some(true) || has_errors {
+        } else if let Some(message) = crash {
+            Verdict::partial(format!("the compiler crashed: {message}"))
+        } else if output.succeeded && finished == Some(true) {
             Verdict::complete()
         } else {
-            let problem = first_problem(&output.log);
-            if finished.is_none() {
-                Verdict::unavailable(format!("cargo could not start to check: {problem}"))
-            } else {
-                Verdict::partial(format!("cargo check failed: {problem}"))
+            match (finished, unexplained_problem(&output.log)) {
+                (Some(false), None) if has_errors => Verdict::complete(),
+                (Some(_), problem) => Verdict::partial(format!(
+                    "cargo check failed: {}",
+                    problem.unwrap_or_else(|| "its errors are not in its report".to_string())
+                )),
+                (None, problem) => {
+                    let problem = problem.unwrap_or_else(|| "it does not say why".to_string());
+                    if has_errors {
+                        Verdict::partial(format!("cargo ended early: {problem}"))
+                    } else {
+                        Verdict::unavailable(format!("cargo could not start to check: {problem}"))
+                    }
+                }
             }
         };
         Ok(Self {
@@ -488,18 +503,48 @@ impl CargoReport {
         })
     }
 
-    /// Returns why nothing is known about `file` although the compiler has found no error in it.
-    pub fn uncovered_reason(&self, file: &Path) -> Option<&'static str> {
-        if self.sources.contains(file) {
-            None
-        } else if self.sources.is_incomplete {
-            Some("the compiler does not tell which files it has read")
-        } else {
-            Some(
-                "the file is not part of any crate of this package, so the compiler does not \
-                 see it",
-            )
+    /// Returns which of `files` the compiler was not done with and why. It is done with those of
+    /// crates that have compiled, and of the others only knows those that it names in an error.
+    pub fn uncovered(&self, files: &[PathBuf]) -> Option<(UncoveredFiles, &'static str)> {
+        let has_error = |file: &Path| {
+            path_to_uri(file)
+                .is_ok_and(|uri| self.store.query(QueryTarget::File(&uri), 1).has_errors())
+        };
+        let compiled = &self.sources.paths;
+        let mut uncovered: Vec<_> = files
+            .iter()
+            .filter(|file| !compiled.contains(Path::new(&display_path(file))) && !has_error(file))
+            .map(|file| {
+                // May have become a link off the disk.
+                let found = is_file_on_disk(file).then(|| canonicalize_best_effort(file));
+                (file, found.unwrap_or_else(|| file.clone()))
+            })
+            .collect();
+        if !uncovered.is_empty() {
+            // The compiler may spell them in another way.
+            let name = |path: &Path| path.file_name().map(|name| name.to_ascii_lowercase());
+            let names: HashSet<_> = uncovered.iter().map(|(_, file)| name(file)).collect();
+            let compiled: HashSet<PathBuf> = compiled
+                .iter()
+                .filter(|path| names.contains(&name(path)) && is_file_on_disk(path))
+                .map(|path| canonicalize_best_effort(path))
+                .collect();
+            uncovered.retain(|(_, file)| !compiled.contains(file) && !has_error(file));
         }
+        let (first, _) = uncovered.first()?;
+        let reason = if self.sources.is_incomplete {
+            "the compiler does not tell which files it has read"
+        } else if self.broken_packages.is_empty() {
+            "the file is not part of any crate of its package, so the compiler does not see it"
+        } else {
+            "the compiler stopped at errors before it was done with the file, or the file is not \
+             part of any crate"
+        };
+        let files = UncoveredFiles {
+            count: uncovered.len(),
+            first: display_path(first),
+        };
+        Some((files, reason))
     }
 
     /// Returns true if files that matter were edited since the run has started.
@@ -640,26 +685,39 @@ fn sources_in_record(text: &str, working_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Returns the first error in what Cargo has printed, with its cause.
-fn first_problem(log: &str) -> String {
-    let mut lines = log
+/// Returns the first problem in what Cargo has printed that is not just a crate with errors, all
+/// of which are among the messages of the compiler. Such a line has no cause below it, unless the
+/// compiler has crashed after the first error.
+fn unexplained_problem(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log
         .lines()
-        .skip_while(|line| !line.starts_with("error"))
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && *line != "Caused by:")
-        .take(4);
-    let Some(first) = lines.next() else {
-        return "it does not say why".to_string();
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let is_error = |line: &str| line.starts_with("error");
+    let is_explained = |index: usize| {
+        lines[index].starts_with("error: could not compile ")
+            && lines[index].contains(" due to ")
+            && lines[index].contains(" previous error")
+            && lines.get(index + 1) != Some(&"Caused by:")
     };
-    let first = first.strip_prefix("error: ").unwrap_or(first);
-    let rest = lines.map(|line| format!("; {line}"));
-    std::iter::once(first.to_string()).chain(rest).collect()
+    if !lines.iter().any(|line| is_error(line)) {
+        return Some("it does not say why".to_string());
+    }
+    let first = (0..lines.len()).find(|&index| is_error(lines[index]) && !is_explained(index))?;
+    let problem = lines[first].strip_prefix("error: ").unwrap_or(lines[first]);
+    let causes = lines[first + 1..]
+        .iter()
+        .take_while(|line| !is_error(line))
+        .filter(|line| **line != "Caused by:")
+        .take(3)
+        .map(|line| format!("; {}", line.trim()));
+    Some(std::iter::once(problem.to_string()).chain(causes).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::diagnostics::QueryTarget;
     use crate::lsp::verdict::CheckStatus;
     use serde_json::{json, Value};
 
@@ -726,6 +784,15 @@ mod tests {
         }
     }
 
+    /// Says why the compiler has not seen `file`, if so.
+    fn uncovered(report: &CargoReport, file: &Path) -> Option<&'static str> {
+        let (files, reason) = report.uncovered(&[file.to_path_buf()])?;
+        assert_eq!((files.count, files.first), (1, display_path(file)));
+        Some(reason)
+    }
+
+    const ONE_ERROR: &str = "error: could not compile `b` (lib) due to 1 previous error\n";
+
     fn finished(success: bool) -> Value {
         json!({ "reason": "build-finished", "success": success })
     }
@@ -760,7 +827,7 @@ mod tests {
     fn messages_become_diagnostics() {
         let project = Project::new();
         let error = project.message(&project.root, error_at("src/lib.rs"));
-        let report = project.report(&[error, finished(false)], false, "");
+        let report = project.report(&[error, finished(false)], false, ONE_ERROR);
         assert!(report.verdict.is_complete());
         let uri = path_to_uri(&project.root.join("src/lib.rs")).expect("uri");
         let summary = report.store.query(QueryTarget::File(&uri), 10);
@@ -791,8 +858,8 @@ mod tests {
 
         let artifact = project.artifact(outside, Some("src/lib.rs"));
         let report = project.report(&[artifact, finished(true)], true, "");
-        assert!(report.uncovered_reason(&inner).is_some());
-        assert_eq!(report.uncovered_reason(&outside.join("src/lib.rs")), None);
+        assert!(uncovered(&report, &inner).is_some());
+        assert_eq!(uncovered(&report, &outside.join("src/lib.rs")), None);
     }
 
     #[test]
@@ -802,15 +869,35 @@ mod tests {
         let artifact = project.artifact(&project.root, Some("src/lib.rs"));
         let report = project.report(&[artifact, finished(true)], true, "");
         assert!(report.verdict.is_complete());
-        assert_eq!(report.uncovered_reason(&lib), None);
-        let unlinked = report.uncovered_reason(&project.root.join("src/old.rs"));
+        assert_eq!(uncovered(&report, &lib), None);
+        let unlinked = uncovered(&report, &project.root.join("src/old.rs"));
         assert!(unlinked.is_some_and(|reason| reason.contains("not part of any crate")));
 
         fs::remove_dir_all(project.root.join("target")).expect("remove target");
         let artifact = project.artifact(&project.root, None);
         let report = project.report(&[artifact, finished(true)], true, "");
-        let unknown = report.uncovered_reason(&lib);
+        let unknown = uncovered(&report, &lib);
         assert!(unknown.is_some_and(|reason| reason.contains("does not tell")));
+    }
+
+    #[test]
+    fn files_of_a_crate_with_errors_are_only_covered_by_their_own() {
+        let project = Project::new();
+        let file = |name: &str| project.root.join("src").join(name);
+        for name in ["fine.rs", "main.rs", "old.rs"] {
+            fs::write(file(name), "").expect("write source");
+        }
+        let messages = [
+            project.message(&project.root, error_at("src/lib.rs")),
+            project.artifact(&project.root, Some("src/main.rs")),
+            finished(false),
+        ];
+        let report = project.report(&messages, false, ONE_ERROR);
+        let files = ["fine.rs", "lib.rs", "main.rs", "old.rs"].map(file);
+        let (files, reason) = report.uncovered(&files).expect("uncovered files");
+        assert_eq!(files.count, 2);
+        assert_eq!(files.first, display_path(&file("fine.rs")));
+        assert!(reason.contains("stopped at errors"), "{reason}");
     }
 
     #[test]
@@ -844,6 +931,37 @@ mod tests {
             (vec![], log, CheckStatus::Unavailable, "could not start"),
             // Killed after the first messages.
             (vec![sums_up.clone()], "", CheckStatus::Unavailable, ""),
+            // An error in one crate does not explain why others were not compiled.
+            (
+                vec![located.clone(), finished(false)],
+                "error: could not compile `b` (lib) due to 1 previous error\n\
+                 error: failed to run custom build command for `a v0.1.0`\n\nCaused by:\n  \
+                 exit code: 101\n",
+                CheckStatus::Partial,
+                "failed to run custom build command for `a v0.1.0`; exit code: 101",
+            ),
+            (
+                vec![located.clone(), finished(false)],
+                "error: could not compile `b` (lib) due to 1 previous error\n\
+                 error: could not compile `a` (lib)\n\nCaused by:\n  \
+                 process didn't exit successfully: `rustc` (signal: 6)\n",
+                CheckStatus::Partial,
+                "could not compile `a` (lib); process didn't exit successfully",
+            ),
+            (
+                vec![located.clone(), finished(false)],
+                "error: could not compile `b` (lib) due to 1 previous error\n\nCaused by:\n  \
+                 process didn't exit successfully: `rustc` (signal: 6)\n",
+                CheckStatus::Partial,
+                "process didn't exit successfully",
+            ),
+            // Cargo itself was killed after the first error.
+            (
+                vec![located.clone()],
+                "",
+                CheckStatus::Partial,
+                "ended early",
+            ),
             // Cargo claims success, but its exit code says otherwise.
             (vec![finished(true)], "", CheckStatus::Partial, ""),
         ] {
@@ -851,8 +969,21 @@ mod tests {
             assert_eq!(verdict.status, status, "{verdict:?}");
             assert!(verdict.reason.is_some_and(|text| text.contains(reason)));
         }
-        let report = project.report(&[located, sums_up, finished(false)], false, "");
-        assert!(report.verdict.is_complete());
+        let log = "warning: build failed, waiting for other jobs to finish...\n\
+                   error: could not compile `b` (lib) due to 1 previous error\n\
+                   error: could not compile `b` (lib test) due to 2 previous errors; 1 warning emitted\n";
+        let messages = [located.clone(), sums_up, finished(false)];
+        assert!(project.report(&messages, false, log).verdict.is_complete());
+        // The run has failed, but nothing says why.
+        let silent = project.report(&messages, false, "").verdict;
+        assert_eq!(silent.status, CheckStatus::Partial);
+
+        let mut crash = error_at("src/lib.rs");
+        crash["level"] = "error: internal compiler error".into();
+        let crash = project.message(&project.root, crash);
+        let crash = project.report(&[crash, finished(false)], false, ONE_ERROR);
+        let reason = crash.verdict.reason.expect("reason");
+        assert!(reason.contains("the compiler crashed"), "{reason}");
     }
 
     #[test]

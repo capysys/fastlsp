@@ -53,6 +53,18 @@ const TESTS: &[(&str, fn())] = &[
         files_outside_of_every_crate_are_partial,
     ),
     (
+        "directories_are_only_complete_if_every_file_was_compiled",
+        directories_are_only_complete_if_every_file_was_compiled,
+    ),
+    (
+        "errors_elsewhere_do_not_hide_a_failed_build_script",
+        errors_elsewhere_do_not_hide_a_failed_build_script,
+    ),
+    (
+        "mistakes_in_the_configuration_of_any_package_are_reported",
+        mistakes_in_the_configuration_of_any_package_are_reported,
+    ),
+    (
         "only_the_package_of_the_file_is_compiled",
         only_the_package_of_the_file_is_compiled,
     ),
@@ -109,6 +121,7 @@ fn start_check(daemon: &Daemon, workspace: &Workspace, file: &str, whole: bool) 
         "workspace_root": root,
         "workspace_wide": whole,
         "directory": whole.then_some(root),
+        "files": [root.join(file)],
     });
     daemon.start_exactly(None, "lsp/check", params)
 }
@@ -291,7 +304,7 @@ fn broken_callers_make_the_result_partial() {
 fn edits_during_a_compiler_run_are_never_called_clean() {
     let workspace = Workspace::cargo();
     let daemon = Daemon::new();
-    for (whole, status) in [(false, CheckStatus::Partial), (true, CheckStatus::Complete)] {
+    for whole in [false, true] {
         workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    1\n}\n");
         workspace.signal("hold");
         let runs = workspace.compiler_runs();
@@ -300,7 +313,7 @@ fn edits_during_a_compiler_run_are_never_called_clean() {
         workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    \"\"\n}\n");
         workspace.clear_signal("hold");
         let summary = finish(&daemon, task);
-        assert_eq!(summary.status, status, "{summary:?}");
+        assert_eq!(summary.status, CheckStatus::Partial, "{summary:?}");
         let error = if whole {
             summary.diagnostics.first()
         } else {
@@ -334,6 +347,112 @@ fn files_outside_of_every_crate_are_partial() {
         let summary = finish(&daemon, start_check(&daemon, &workspace, file, false));
         assert_eq!(summary.status, status, "{file}: {summary:?}");
     }
+}
+
+fn directories_are_only_complete_if_every_file_was_compiled() {
+    let workspace = Workspace::cargo();
+    let cli = Cli::new(&workspace);
+    let check = |dir: &str, code: i32| {
+        let check = cli.run(&["check", dir]);
+        assert_eq!(check.status.code(), Some(code), "{check:?}");
+        stdout(&check)
+    };
+    let text = check(".", 0);
+    assert!(
+        text.contains("[status: complete | scope: 3 of 3 files in "),
+        "{text}"
+    );
+
+    let forgotten = workspace.write("src/forgotten.rs", "this is no code\n");
+    for (dir, scope) in [(".", "3 of 4 files in "), ("src", "1 of 2 files in ")] {
+        let text = check(dir, 3);
+        assert!(!text.contains("No diagnostics."), "{text}");
+        assert!(
+            text.contains(&format!("[status: partial | scope: {scope}")),
+            "{text}"
+        );
+        assert!(text.contains("1 file affected, first "), "{text}");
+        assert!(text.contains("forgotten.rs: "), "{text}");
+    }
+
+    // An error in another file is no excuse.
+    workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    \"\"\n}\n");
+    let text = check(".", 3);
+    assert!(text.contains("mismatched types"), "{text}");
+    assert!(
+        text.contains("[status: partial | scope: 1 of 4 files in "),
+        "{text}"
+    );
+
+    std::fs::remove_file(forgotten).expect("delete file");
+    // Clients of 0.7.2 do not say which files they mean, so nobody knows whether all are covered.
+    let daemon = Daemon::new();
+    let params = json!({
+        "file": workspace.root().join("src/lib.rs"),
+        "workspace_root": workspace.root(),
+        "workspace_wide": true,
+        "directory": workspace.root(),
+    });
+    let summary = finish(&daemon, daemon.start_exactly(None, "lsp/check", params));
+    let reason = summary.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("version of the client"), "{summary:?}");
+    assert_eq!(summary.status, CheckStatus::Partial, "{summary:?}");
+
+    workspace.write("base/src/lib.rs", "pub fn rate() -> u32 {\n    1\n}\n");
+    check(".", 0);
+}
+
+/// `demo` is never compiled because of its build script, and `other` has an error.
+fn errors_elsewhere_do_not_hide_a_failed_build_script() {
+    let workspace = Workspace::cargo();
+    let manifest = std::fs::read_to_string(workspace.root().join("Cargo.toml")).expect("read");
+    let manifest = manifest.replace("[workspace]\n", "[workspace]\nmembers = [\"other\"]\n");
+    workspace.write("Cargo.toml", &manifest);
+    workspace.write(
+        "other/Cargo.toml",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let wrong = "pub fn wrong() -> u8 {\n    \"\"\n}\n";
+    workspace.write("other/src/lib.rs", wrong);
+    workspace.write("src/lib.rs", wrong);
+    workspace.signal("fail-build");
+    let check = Cli::new(&workspace).run(&["check", "."]);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    assert!(text.contains("mismatched types"), "{text}");
+    assert!(text.contains("[status: partial"), "{text}");
+    assert!(text.contains("custom build command"), "{text}");
+}
+
+fn mistakes_in_the_configuration_of_any_package_are_reported() {
+    let workspace = Workspace::cargo();
+    workspace.write("base/fastlsp.toml", "[servers.rust]\npresset = \"x\"\n");
+    let cli = Cli::new(&workspace);
+    let expect_mistake = |target: &str| {
+        let check = cli.run(&["check", target]);
+        assert_eq!(check.status.code(), Some(1), "{target}: {check:?}");
+        let text = stdout(&check);
+        assert!(text.contains("unknown key 'presset'"), "{text}");
+    };
+    // The first file of the directory belongs to another package.
+    for target in [".", "base", "base/src/lib.rs"] {
+        expect_mistake(target);
+    }
+    // It is not the configuration of this file.
+    let other = cli.run(&["check", "src/lib.rs"]);
+    assert_eq!(other.status.code(), Some(0), "{other:?}");
+
+    // The directory of a workspace without a package of its own.
+    std::fs::rename(
+        workspace.root().join("base/fastlsp.toml"),
+        workspace.root().join("fastlsp.toml"),
+    )
+    .expect("move configuration");
+    workspace.write("Cargo.toml", "[workspace]\nmembers = [\"base\"]\n");
+    for file in ["src/lib.rs", "build.rs"] {
+        std::fs::remove_file(workspace.root().join(file)).expect("delete file");
+    }
+    expect_mistake(".");
 }
 
 /// `default-members` make Cargo check another package in the same directory.

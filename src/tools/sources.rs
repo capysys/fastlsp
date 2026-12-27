@@ -74,11 +74,17 @@ impl SkippedFiles {
 /// One request that covers some of the files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckUnit {
-    pub file: PathBuf,
-    /// Number of files that the answer covers.
-    pub files: usize,
-    /// The answer is about all files of the project instead of only `file`.
+    /// The files that the answer has to cover. Never empty.
+    pub files: Vec<PathBuf>,
+    /// The answer is about all files of the project instead of only one.
     pub whole_project: bool,
+}
+
+impl CheckUnit {
+    /// Returns the file that leads to the project.
+    pub fn file(&self) -> &Path {
+        self.files.first().map_or(Path::new(""), PathBuf::as_path)
+    }
 }
 
 /// Collects all source files below `dir`, leaving out dependencies, build output and worktrees. Links have to
@@ -255,8 +261,7 @@ pub fn plan_check(files: &[PathBuf]) -> Vec<CheckUnit> {
         match package {
             Some(package) => packages.entry(package).or_default().push(file),
             None => units.push(CheckUnit {
-                file: file.clone(),
-                files: 1,
+                files: vec![file.clone()],
                 whole_project: false,
             }),
         }
@@ -266,13 +271,10 @@ pub fn plan_check(files: &[PathBuf]) -> Vec<CheckUnit> {
         for member in workspace_members(&package) {
             covered.extend(packages.remove(&member).unwrap_or_default());
         }
-        if let Some(file) = covered.first() {
-            units.push(CheckUnit {
-                file: file.to_path_buf(),
-                files: covered.len(),
-                whole_project: true,
-            });
-        }
+        units.push(CheckUnit {
+            files: covered.into_iter().cloned().collect(),
+            whole_project: true,
+        });
     }
     units
 }
@@ -453,8 +455,12 @@ mod tests {
         let units: Vec<_> = units
             .iter()
             .map(|unit| {
-                let file = unit.file.strip_prefix(&root).unwrap().to_str().unwrap();
-                (file.replace('\\', "/"), unit.files, unit.whole_project)
+                let file = unit.file().strip_prefix(&root).unwrap().to_str().unwrap();
+                (
+                    file.replace('\\', "/"),
+                    unit.files.len(),
+                    unit.whole_project,
+                )
             })
             .collect();
         let expected = [

@@ -229,12 +229,20 @@ impl DaemonState {
             == Language::Rust
         {
             let (file, workspace_root) = requested_file(req)?;
-            let (file, project) = self.locate_file(file, workspace_root).await?;
+            let (file, project) = self.locate_file(file, workspace_root.clone()).await?;
+            let files = if workspace_wide {
+                let files = req.params.get("files").cloned();
+                files.and_then(|files| serde_json::from_value(files).ok())
+            } else {
+                Some(vec![file.clone()])
+            };
             let query = CompilerQuery {
+                workspace_root,
                 project,
                 file,
                 directory,
                 whole_workspace: workspace_wide,
+                files,
             };
             let summary = self.check_compiled(query, &ClientContext::of(req)).await?;
             return Ok(serde_json::to_value(summary)?);

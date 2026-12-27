@@ -53,7 +53,7 @@ fastlsp install --client claude --uninstall --with-rules
 | `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
 | `all` | All of the above | All of the above |
 
-`--uninstall` brings back the original bytes from the backup if nothing else in the file has changed since. Otherwise it only removes what fastlsp has added and keeps your changes.
+`--uninstall` brings back the original bytes from the latest backup if nothing else in the file has changed since. Otherwise it only removes what fastlsp has added and keeps your changes, after another backup. A file is only deleted if `install` has created it, which it records in `<file>.fastlsp.created`, and if it still has the same content.
 
 `--with-rules` adds a short block, between `<!-- fastlsp:start -->` and `<!-- fastlsp:end -->`, that tells the agent when to use each tool.
 
@@ -187,7 +187,7 @@ fastlsp stop             # or: fastlsp daemon --stop
 
 `fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, the daemon runs `cargo check --all-targets` for the package of the file, up to the limit for loading a project, and no language server is needed. The scope names the package, such as `file src/lib.rs only, compiled with package shop`: packages that use it are not checked. If the run takes longer, the result is `partial`, and the run goes on so that the next call is faster.
 
-For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
+For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace, and the result is only `complete` if each of them belongs to a crate that compiled or has an error itself. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
 
 ### Status of a check
 
@@ -204,9 +204,9 @@ Other reasons for `partial`:
 
 - The configuration is broken, for example `tsconfig.json` extends a file that does not exist. The language servers fall back to defaults that hide errors.
 - A Rust file has no errors, but other files of its package or a dependency do. The compiler may have stopped before it got to the file.
-- No crate of the package contains the Rust file, or a `cfg` leaves it out on this platform.
+- No crate of the package contains a Rust file, or a `cfg` leaves it out on this platform.
 - The project has a TypeScript version or a Python environment of its own that was not used, because it is not a [trusted workspace](#trusted-workspaces).
-- The Rust compiler reports an error without a location, or a build script fails.
+- The Rust compiler crashes or reports an error without a location, or a build script fails, even if there are other errors.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 
 ### Loading a project

@@ -41,7 +41,7 @@ pub struct CheckTarget {
 impl CheckTarget {
     /// Returns a file that belongs to the target.
     pub fn representative(&self) -> &Path {
-        self.units.first().map_or(&self.path, |unit| &unit.file)
+        self.units.first().map_or(&self.path, CheckUnit::file)
     }
 
     fn scope(&self, files_checked: usize) -> CheckScope {
@@ -50,7 +50,11 @@ impl CheckTarget {
             path: self.path.display().to_string(),
             files_checked,
             files_total: self.skipped.total()
-                + self.units.iter().map(|unit| unit.files).sum::<usize>(),
+                + self
+                    .units
+                    .iter()
+                    .map(|unit| unit.files.len())
+                    .sum::<usize>(),
             package: None,
         }
     }
@@ -68,8 +72,7 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
     if canonical.is_file() {
         Language::from_path(&canonical)?;
         let unit = CheckUnit {
-            file: canonical.clone(),
-            files: 1,
+            files: vec![canonical.clone()],
             whole_project: false,
         };
         return Ok(CheckTarget {
@@ -144,12 +147,14 @@ async fn check_unit(
     unit: &CheckUnit,
 ) -> Result<DiagnosticsSummary> {
     let mut params = json!({
-        "file": unit.file.display().to_string(),
+        "file": unit.file().display().to_string(),
         "workspace_root": target.workspace_root.display().to_string(),
         "workspace_wide": unit.whole_project
     });
     if unit.whole_project {
         params["directory"] = json!(target.path.display().to_string());
+        let files = unit.files.iter().map(|file| file.display().to_string());
+        params["files"] = files.collect();
     }
     let resp = backend.request("lsp/check", params, true).await?;
     let mut summary: DiagnosticsSummary = serde_json::from_value(resp)?;
@@ -214,23 +219,30 @@ struct Merged {
 impl Merged {
     fn add(&mut self, unit: &CheckUnit, result: Result<DiagnosticsSummary>) {
         self.answered += 1;
+        let files = unit.files.len();
         let part = match result {
             Ok(part) => part,
             Err(err) => {
                 let failed = self.failed.get_or_insert((err, 0));
-                failed.1 += unit.files;
+                failed.1 += files;
                 return;
             }
         };
         if part.is_complete() {
-            self.files_complete += unit.files;
+            self.files_complete += files;
         } else {
             let reason = part.reason.unwrap_or_default();
-            let incomplete =
-                self.incomplete
-                    .get_or_insert((unit.file.clone(), reason, part.status, 0));
+            // Nothing is known about the whole unit unless the daemon tells which files it means.
+            let (first, affected) = match part.uncovered {
+                Some(uncovered) => (PathBuf::from(uncovered.first), uncovered.count.min(files)),
+                None => (unit.file().to_path_buf(), files),
+            };
+            self.files_complete += files - affected;
+            let incomplete = self
+                .incomplete
+                .get_or_insert((first, reason, part.status, 0));
             incomplete.2 = incomplete.2.max(part.status);
-            incomplete.3 += unit.files;
+            incomplete.3 += affected;
         }
         self.summary.total_count += part.total_count;
         self.summary.diagnostics.extend(part.diagnostics);
@@ -435,7 +447,7 @@ fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
 mod tests {
     use super::*;
     use crate::error::DaemonError;
-    use crate::lsp::diagnostics::DiagnosticSeverity;
+    use crate::lsp::diagnostics::{DiagnosticSeverity, UncoveredFiles};
     use crate::lsp::encoding::{Position, Range};
 
     fn error(uri: &str, line: u32, message: &str) -> DiagnosticItem {
@@ -465,8 +477,7 @@ mod tests {
 
     fn unit(name: &str, files: usize) -> CheckUnit {
         CheckUnit {
-            file: PathBuf::from("/repo").join(name),
-            files,
+            files: vec![PathBuf::from("/repo").join(name); files],
             whole_project: files > 1,
         }
     }
@@ -591,6 +602,20 @@ mod tests {
             partial.reason.as_deref(),
             Some("1 file affected, first b.py: loading")
         );
+
+        // Only some files of a compiler run are missing.
+        let mut unlinked = result(Verdict::partial("no crate"), Vec::new());
+        unlinked.uncovered = Some(UncoveredFiles {
+            count: 1,
+            first: "/repo/old.rs".to_string(),
+        });
+        let unlinked = merge(&target, vec![clean(), clean(), Ok(unlinked)]).unwrap();
+        assert_eq!(unlinked.scope.as_ref().unwrap().files_checked, 5);
+        assert_eq!(
+            unlinked.reason.as_deref(),
+            Some("1 file affected, first old.rs: no crate")
+        );
+        assert_eq!(unlinked.uncovered, None);
 
         let stale = Ok(result(Verdict::stale("old"), Vec::new()));
         let stale = merge(&target, vec![loading(), stale, clean()]).unwrap();

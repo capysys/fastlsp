@@ -30,7 +30,7 @@ A repository can no longer choose which programs run, and neither the daemon nor
 ### Changed
 
 - For Rust, `check` and `hook` run `cargo check --all-targets` for the package of the file, or for the workspace if you check a directory. They no longer need `rust-analyzer` or wait until it has loaded the project. Errors in packages that use the changed one are only found by checking a directory.
-- Unknown keys in `fastlsp.toml` are errors that name the key and those expected. Before, a typing mistake was ignored.
+- Unknown keys in `fastlsp.toml` are errors that name the key and those expected. Before, a typing mistake was ignored. Checking a directory reads the file of every Rust package in it.
 - `check` skips files above 16 MiB and links that leave the workspace, and is `partial` then.
 - `impact` and `context` show the location but not the code of references and definitions outside of the workspace.
 - Outside of a git repository, tools are only looked for in the project itself and no longer in the directories above it.
@@ -41,9 +41,9 @@ A repository can no longer choose which programs run, and neither the daemon nor
 
 ### Fixed
 
-- A Rust file that no crate contains, or that a `cfg` leaves out, is `partial` whatever `rust-analyzer` says about it, and each compiler error is listed once.
+- A Rust file that no crate contains, or that a `cfg` leaves out, is `partial` whatever `rust-analyzer` says about it, and so is a directory with such a file. Each compiler error is listed once.
 - On macOS, a deleted file could stay known to the language server if it had been changed just before.
-- `fastlsp install` overwrote the backup of an earlier run and sorted the keys of JSON files. Backups are now kept, and `--uninstall` brings back the original bytes if nothing else has changed.
+- `fastlsp install` overwrote the backup of an earlier run and sorted the keys of JSON files. Backups are now kept, and `--uninstall` brings back the original bytes if nothing else has changed. It only deletes files that `install` has created.
 - On Windows, changes were lost without notice if many files changed at once, and results could then describe old files. Of 3,000 changes in a test, 2,998 went missing.
 - A renamed file was reported to the language server as changed instead of deleted, and files in a directory that was moved into the project or out of it were not reported at all.
 - A language server that hung stayed in use, so that every further call timed out as well. It is now replaced, and so is one that no longer reads its input, for which calls used to wait without end.

@@ -573,6 +573,26 @@ fn links_out_of_the_workspace_are_rejected() {
             assert!(error.starts_with(expected), "{method}: {error}");
         }
     }
+    // The files of a directory are named one by one.
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    workspace.write("Cargo.toml", manifest);
+    let own = workspace.write("src/lib.rs", "");
+    for (files, directory) in [
+        (vec![own.clone(), outside.join("a.rs")], workspace.root()),
+        (vec![workspace.root().join("linked/a.rs")], workspace.root()),
+        (vec![own.clone()], &outside),
+    ] {
+        let params = json!({
+            "file": own,
+            "workspace_root": workspace.root(),
+            "workspace_wide": true,
+            "directory": directory,
+            "files": files,
+        });
+        let error = daemon.request("lsp/check", params).error.expect("error");
+        let expected = "security policy violation: ";
+        assert!(error.message.starts_with(expected), "{error:?}");
+    }
     let cli = Cli::new(&workspace);
     for args in [
         ["check", "linked/secret.ts"].as_slice(),

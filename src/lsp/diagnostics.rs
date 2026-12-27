@@ -138,6 +138,10 @@ pub struct DiagnosticsSummary {
     /// The Cargo package that was compiled, if that decides what the result covers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// What the daemon found missing in the files it was asked about. The client includes it in
+    /// `reason` and `scope`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncovered: Option<UncoveredFiles>,
     /// Compiler errors in files outside the scope.
     #[serde(default)]
     pub errors_elsewhere: usize,
@@ -151,6 +155,13 @@ pub struct DiagnosticsSummary {
     /// the files.
     #[serde(default)]
     pub skipped_files: usize,
+}
+
+/// Files that a compiler run says nothing about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncoveredFiles {
+    pub count: usize,
+    pub first: String,
 }
 
 impl DiagnosticsSummary {
