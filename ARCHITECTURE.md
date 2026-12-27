@@ -110,7 +110,7 @@ A linked worktree may be inside of the main checkout. Its files belong to its ow
 
 A server that leaves a message unread for the longer time is ended even if it is not silent. Messages to a server are written by a task of their own, so an abandoned request never leaves half a message behind.
 
-**Watched files.** `src/daemon/sync.rs` collects the changes of a workspace until the next request passes them on. When a directory is moved away, no platform says what was in it, so `src/daemon/listing.rs` keeps the names of all files, and each one is reported as deleted. If a path is gone that was never listed, or changes were lost, the session is replaced.
+**Watched files.** `src/daemon/sync.rs` collects the changes of a workspace until the next request passes them on. When a directory is moved away, no platform says what was in it, so `src/daemon/listing.rs` keeps the names of all files, and each one is reported as deleted. If a path is gone that was never listed, or changes were lost, the session is replaced. On Linux, a new directory is only watched once it has been reported. It is listed after that, and if it is gone by then, nobody knows what was in it and the session is replaced as well.
 
 `resolve_server` in `src/daemon/registry.rs` chooses the server. Configuration is optional and comes first:
 

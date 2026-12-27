@@ -58,24 +58,26 @@ impl Listing {
         self.dirs.entry(path.to_path_buf()).or_default();
     }
 
-    /// Adds something that was gone before anybody could see what it was: a file, or a directory
-    /// that had nothing in it but what is reported. What is known of it already remains true.
-    pub fn add_unseen(&mut self, path: &Path) {
+    /// Adds something that was gone before anybody could see what it was: a file or a directory.
+    /// `is_complete` if a directory had nothing in it but what is reported. What is known of it
+    /// already remains true.
+    pub fn add_unseen(&mut self, path: &Path, is_complete: bool) {
         let entry = match self.take_entry(path) {
             Some(Entry::Link) => Entry::Link,
             _ => Entry::File,
         };
         self.add(path, entry);
-        self.add_unseen_dir(path);
+        self.add_unseen_dir(path, is_complete);
     }
 
     /// Like [`Self::add_unseen`], but it does not matter if it was a file.
-    pub fn add_unseen_dir(&mut self, path: &Path) {
+    pub fn add_unseen_dir(&mut self, path: &Path, is_complete: bool) {
         let contents = self.dirs.entry(path.to_path_buf());
-        contents.or_insert_with(|| Contents {
+        let contents = contents.or_insert_with(|| Contents {
             is_listed: true,
             ..Contents::default()
         });
+        contents.is_listed &= is_complete;
     }
 
     /// Records that every entry of the directory was added.
@@ -128,6 +130,20 @@ impl Listing {
         }
     }
 
+    /// Like [`Self::remove`] for what is known not to have been a directory.
+    pub fn remove_file(&mut self, path: &Path) -> Gone {
+        let is_link = self.entry(path) == Some(Entry::Link);
+        match self.remove(path) {
+            Gone::Unknown if !is_link => Gone::Known(Vec::new()),
+            gone => gone,
+        }
+    }
+
+    fn entry(&self, path: &Path) -> Option<Entry> {
+        let contents = self.dirs.get(path.parent()?)?;
+        contents.entries.get(path.file_name()?).copied()
+    }
+
     fn take_entry(&mut self, path: &Path) -> Option<Entry> {
         let contents = self.dirs.get_mut(path.parent()?)?;
         let entry = contents.entries.remove(path.file_name()?)?;
@@ -136,12 +152,8 @@ impl Listing {
     }
 
     pub fn is_in_ignored(&self, path: &Path) -> bool {
-        path.ancestors().skip(1).any(|dir| {
-            let contents = dir.parent().and_then(|parent| self.dirs.get(parent));
-            let entry = contents.zip(dir.file_name());
-            entry
-                .is_some_and(|(contents, name)| contents.entries.get(name) == Some(&Entry::Ignored))
-        })
+        let mut dirs = path.ancestors().skip(1);
+        dirs.any(|dir| self.entry(dir) == Some(Entry::Ignored))
     }
 }
 
@@ -207,13 +219,17 @@ mod tests {
     fn links_that_were_also_reported_unseen_are_unknown() {
         let link = Path::new("r/link");
         let mut replaced = listing(&["r"], &[("r/link", Entry::Link)]);
-        replaced.add_unseen(link);
+        replaced.add_unseen(link, true);
         assert_eq!(replaced.remove(link), Gone::Unknown, "link, then unseen");
 
         let mut recreated = listing(&["r"], &[]);
-        recreated.add_unseen(link);
+        recreated.add_unseen(link, true);
         recreated.add(link, Entry::Link);
         assert_eq!(recreated.remove(link), Gone::Unknown, "unseen, then link");
         assert_eq!(recreated.len(), 1);
+
+        let mut unlinked = listing(&["r"], &[("r/link", Entry::Link)]);
+        assert_eq!(unlinked.remove_file(link), Gone::Unknown, "no directory");
+        assert_eq!(unlinked.remove_file(link), Gone::Known(Vec::new()));
     }
 }
