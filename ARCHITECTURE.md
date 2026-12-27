@@ -1,6 +1,6 @@
 # Architecture
 
-fastlsp exists because language servers are accurate but slow to start. It keeps them running in a background daemon and gives short-lived callers, such as shells and coding agents, a small interface to them. It has no parser, type checker or index of its own: every diagnostic, reference and signature comes from a language server.
+fastlsp exists because language servers are accurate but slow to start. It keeps them running in a background daemon and gives short-lived callers, such as shells and coding agents, a small interface to them. It has no parser, type checker or index of its own: every diagnostic, reference and signature comes from a language server, or from Cargo for diagnostics of Rust.
 
 This document describes the code as it is. For user-facing behavior see [docs/CONFIGURATION.md](docs/CONFIGURATION.md), and for the threat model [docs/SECURITY.md](docs/SECURITY.md).
 
@@ -26,6 +26,7 @@ This document describes the code as it is. For user-facing behavior see [docs/CO
    │ server/connection.rs → server/handlers.rs        │
    │ server/documents.rs    confine and sync the file │
    │ server/pool.rs         up to 6 warm sessions     │
+   │ server/compile.rs      runs cargo check          │
    └──────┬───────────────────┬───────────────────┬───┘
           │ LSP over stdio    │                   │      lsp/client.rs
           ▼                   ▼                   ▼
@@ -143,7 +144,14 @@ Most servers answer while they are still loading, from whatever they know by the
 
 **`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults without a word, makes the result `partial`.
 
-**`src/lsp/compiler.rs`** runs the Rust compiler. `rust-analyzer` answers from its own analysis at once, but that lacks most compiler errors, such as those of the borrow checker. They come from `cargo check`, so fastlsp turns off the automatic runs of the server and requests one per check with `rust-analyzer/runFlycheck`. Concurrent checks share a run. The end of a cancelled run looks like that of a finished one, so after loading a project the first run only serves to outlast earlier ones. The server drops compiler errors without a location in the project. Its log contains them, and one that never became a diagnostic makes the result `partial`. The log arrives separately from the messages of the server. It also mentions the ids of requests that the server does not know, so fastlsp sends one before and one after the run and reads the log up to there. If the log does not get that far within five seconds, the result is `partial` as well. The run covers the whole workspace: errors in other files are counted, and make the result for a file without errors `partial`, because the compiler may have stopped before it got there.
+**`src/daemon/server/compile.rs`** answers `check` for Rust with a run of `cargo check` that belongs to the daemon, without a language server. `rust-analyzer` lacks most compiler errors, such as those of the borrow checker, and only passes on some of what the compiler says. `src/daemon/cargo.rs` starts the run for the package of the file, or for the whole workspace if a directory is checked: all targets, the default features, and with `--keep-going`, so that the first error does not hide others. A result for a file names the package in its scope. Four things decide whether it is `complete`:
+
+- **What the compiler says.** Errors with a location become diagnostics. Without one, as from the linker or a build script, the result is `partial`. If Cargo cannot start to check, as with a broken manifest, it is `unavailable`.
+- **What the compiler has read.** The dependency information next to each compiled crate lists its source files. A file that is in none of them belongs to no crate, or is left out by a `cfg`, and is `partial`.
+- **Errors in other files** of the package or its dependencies. They are counted, and make the result for a file without errors `partial`, because the compiler may have stopped before it got there.
+- **Edits during the run.** If one of these files was modified after the start of the run, its content decides whether the check starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`.
+
+A request only uses a run that began after it. Concurrent requests for the same package and toolchain wait for each other instead of making Cargo queue up their runs, and share the next one. A run that takes longer than a request may wait goes on, because the crates it has compiled make the next one faster. It ends after ten minutes, or with the daemon.
 
 Pyright and BasedPyright need more care. They analyze in slices, and after each one they publish diagnostics for every changed file. For files whose turn has not come yet, these are the old diagnostics under the new version. Only then do they announce by progress that they are not done. After such a report, `check` sends a request that no server knows. The error in return proves that an announcement would have arrived by now. If there is one, `check` waits for the end of the analysis.
 

@@ -135,6 +135,9 @@ pub struct DiagnosticsSummary {
     /// The files the result is about.
     #[serde(default)]
     pub scope: Option<CheckScope>,
+    /// The Cargo package that was compiled, if that decides what the result covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     /// Compiler errors in files outside the scope.
     #[serde(default)]
     pub errors_elsewhere: usize,
@@ -419,22 +422,6 @@ impl DiagnosticsStore {
         if self.by_uri.remove(uri).is_some_and(|entry| entry.external) {
             self.external_count -= 1;
         }
-    }
-
-    /// Returns true when a pulled diagnostic for `uri` has the given `code`.
-    pub fn has_pulled_code(&self, uri: &str, code: &str) -> bool {
-        self.by_uri.get(uri).is_some_and(|entry| {
-            let mut codes = entry.pull_items.iter().filter_map(|d| d.code.as_deref());
-            codes.any(|known| known == code)
-        })
-    }
-
-    /// Returns true when a diagnostic starting with `message` was pushed for any file.
-    pub fn has_pushed_message(&self, message: &str) -> bool {
-        self.by_uri
-            .values()
-            .flat_map(|entry| &entry.push_items)
-            .any(|item| item.message.starts_with(message))
     }
 
     /// Returns the pushed errors in files that `target` leaves out, sorted by location.

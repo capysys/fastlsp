@@ -502,12 +502,21 @@ impl ChangeRecorder {
             DirectoryChange::Created(path) => self.on_created(path, false),
             DirectoryChange::FileCreated(path) => self.on_created(path, true),
             DirectoryChange::Changed(path) => {
-                if !self.is_foreign(&path) && !is_output(&self.root, &path) {
+                if !self.is_foreign(&path)
+                    && !is_output(&self.root, &path)
+                    && !self.is_known_to_be_gone(&path)
+                {
                     lock(&self.pending).record(path, FileChangeType::Changed);
                 }
             }
             DirectoryChange::Gone(path) => self.on_gone(path, false),
-            DirectoryChange::FileGone(path) => self.on_gone(path, true),
+            DirectoryChange::FileGone(path) => {
+                self.on_gone(path.clone(), true);
+                // macOS may say so along with its creation, whichever was first.
+                if fs::symlink_metadata(&path).is_ok() {
+                    self.on_created(path, true);
+                }
+            }
             DirectoryChange::Lost => lock(&self.pending).overflow(),
         }
     }
@@ -554,6 +563,14 @@ impl ChangeRecorder {
         if !is_output(&self.root, &path) {
             lock(&self.pending).record(path, FileChangeType::Created);
         }
+    }
+
+    /// Returns true if the end of `path` was reported and nothing took its place. macOS sums up
+    /// what happened to a file, and says last that it was modified.
+    fn is_known_to_be_gone(&self, path: &Path) -> bool {
+        let is_reported =
+            self.last_gone.as_deref() == Some(path) || lock(&self.pending).is_gone(path);
+        is_reported && fs::symlink_metadata(path).is_err()
     }
 
     fn on_gone(&mut self, path: PathBuf, is_file: bool) {
@@ -1102,6 +1119,64 @@ mod tests {
         };
         list_below(root, &recorder.listing, root, Found::AtStart, |_| true);
         recorder
+    }
+
+    /// macOS sums up all that happened to a file in one event. Taking it apart yields its creation,
+    /// its end and its modification, always in this order.
+    #[test]
+    fn events_that_sum_up_several_changes_end_with_the_state_on_disk() {
+        use DirectoryChange::{Changed, FileCreated, FileGone};
+        for existing in [false, true] {
+            for exists_after in [false, true] {
+                for modified in [false, true] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let root = fs::canonicalize(tmp.path()).unwrap();
+                    let file = root.join("a.py");
+                    if existing {
+                        fs::write(&file, "").unwrap();
+                    }
+                    let mut recorder = recorder(&root);
+                    if exists_after {
+                        fs::write(&file, "x = 1\n").unwrap();
+                    } else {
+                        let _ = fs::remove_file(&file);
+                    }
+                    recorder.on_change(FileCreated(file.clone()));
+                    recorder.on_change(FileGone(file.clone()));
+                    if modified {
+                        recorder.on_change(Changed(file.clone()));
+                    }
+                    let case = format!("{existing}, {exists_after}, {modified}");
+                    let pending = lock(&recorder.pending);
+                    assert!(!pending.overflowed, "{case}");
+                    assert_eq!(pending.is_gone(&file), !exists_after, "{case}");
+                    drop(pending);
+                    // Told apart from then on, too.
+                    if exists_after {
+                        fs::remove_file(&file).unwrap();
+                        recorder.on_change(FileGone(file.clone()));
+                    }
+                    let pending = lock(&recorder.pending);
+                    assert!(!pending.overflowed && pending.is_gone(&file), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The server may be told of the end of a file between the parts of such an event.
+    #[test]
+    fn files_that_are_gone_do_not_change() {
+        use DirectoryChange::{Changed, FileGone};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let file = root.join("a.py");
+        fs::write(&file, "").unwrap();
+        let mut recorder = recorder(&root);
+        fs::remove_file(&file).unwrap();
+        recorder.on_change(FileGone(file.clone()));
+        lock(&recorder.pending).by_path.clear();
+        recorder.on_change(Changed(file));
+        assert!(lock(&recorder.pending).by_path.is_empty());
     }
 
     /// The watcher may be so late that the directory of a file it is told of is gone already.

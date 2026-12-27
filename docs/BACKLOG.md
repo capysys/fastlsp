@@ -2,12 +2,9 @@
 
 Ideas that came up while fixing false cleans for 0.7.2 and were left out on purpose. None of them is a promise.
 
-- **Run `cargo check` directly.** Its exit code covers errors that no language server passes on, and it would remove the dependency on how `rust-analyzer` announces and logs its runs. Planned for 0.8.0.
 - **Skip the compiler run for unchanged Rust files.** Needs proof that the file watcher has not missed anything, including build scripts and environment variables.
-- **One line per error in Rust.** `rust-analyzer` and the compiler often report the same error with different wording, and both are listed and counted.
 - **Other compiler configurations.** Rust targets behind `required-features`, inactive features and other platforms are not compiled. Neither does a plain `cargo check`, but the scope could say so.
 - **Files outside of every `tsconfig.json`.** They are checked with default options, which `tsc -p` would not do.
-- **A shorter wait for broken manifests.** `rust-analyzer` is asked to load the project again before the result is `unavailable`, which takes seconds.
 - **The harness for Go**, with `go vet` as the reference, and in CI on Linux and macOS.
 - **Configuration files below `build` and `dist`.** The watcher notices source files there, but not a `tsconfig.json` or `Cargo.toml`.
 - **Rust edits with a restored modification time.** `cargo` itself takes such a file for unchanged, and so does every check that relies on it.
@@ -23,7 +20,7 @@ Left out while making the shared daemon solid for 0.8.0:
 - **Fairness between clients.** Each connection is limited to 32 requests at a time, but nothing keeps one client from occupying a language server that others need.
 - **Newer versions of `notify`.** A release that reports lost changes on Windows could replace `DirectoryWatcher`, once the minimum Rust version allows for it.
 - **A firm limit for remembered toolchains.** `DaemonState::toolchains` only forgets entries that are older than a minute, so many different clients within a minute make it grow for a while.
-- **Errors in nested worktrees as `errors_elsewhere`.** `DiagnosticsStore::errors_outside` does not leave them out. This only matters if `rust-analyzer` reports on files of such a worktree.
+- **Errors in nested worktrees as `errors_elsewhere`.** `DiagnosticsStore::errors_outside` does not leave them out. This only matters if a crate of the main checkout includes files of such a worktree.
 - **`tsserver` that hangs behind a TypeScript server.** `vtsls` passes requests on to it and may still answer others itself, so that it does not count as hung.
 - **Progress for long calls.** MCP clients could be told that a server is still loading instead of waiting without a sign of life.
 
@@ -37,3 +34,10 @@ Left out while closing security holes for 0.8.0:
 - **A command to trust a project**, such as `fastlsp trust`, instead of editing `config.toml`.
 - **Logs and statistics without a home directory.** They go to `fastlsp` in the shared temporary directory, where another user could have created it first.
 - **Paths within flags.** `RUSTFLAGS`, `CFLAGS` and the like can name files of an untrusted workspace. Removing them needs a parser for each.
+
+Left out while running Cargo in the daemon for 0.8.0:
+
+- **Directories with Rust files that no crate compiles.** `check` on such a file says so, but `check` on its directory only covers the crates and does not mention the file.
+- **Callers in other packages.** `check` on a file compiles its package, and names it in the scope. The packages that depend on it could be compiled as well, which takes longer.
+- **Clippy.** The daemon could run `cargo clippy` instead of `cargo check`, for users who ask for it.
+- **Progress of a long compiler run.** A `partial` result could say how many crates are done.

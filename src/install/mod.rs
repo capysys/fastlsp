@@ -1,12 +1,14 @@
 pub mod adapters;
+pub mod files;
 pub mod rules;
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::error::{FastLspError, Result};
 use crate::install::adapters::{apply_client_config, render_config_snippet, ConfigAction};
 use crate::install::rules::{apply_rules_file, RulesAction};
+
+pub use crate::install::files::backup_path;
 
 /// Tier-1 verified MCP client targets supported by `fastlsp install`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,13 +157,6 @@ pub fn resolve_home_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     Err(FastLspError::Config(
         "unable to determine user home directory; pass --home <dir>".to_string(),
     ))
-}
-
-/// Computes `<file>.fastlsp.bak` backup path for any target path (including dotfiles).
-pub fn backup_path(path: &Path) -> PathBuf {
-    let mut os: OsString = path.as_os_str().to_os_string();
-    os.push(".fastlsp.bak");
-    PathBuf::from(os)
 }
 
 /// Computes the Windows Start Menu shortcut path (`fastlsp.lnk`).

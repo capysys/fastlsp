@@ -60,6 +60,10 @@ const TESTS: &[(&str, fn())] = &[
         servers_do_not_inherit_secrets,
     ),
     (
+        "compilers_do_not_inherit_secrets",
+        compilers_do_not_inherit_secrets,
+    ),
+    (
         "daemon_does_not_inherit_secrets",
         daemon_does_not_inherit_secrets,
     ),
@@ -164,29 +168,39 @@ fn path_entries_in_the_workspace_are_not_searched() {
     // Even asking it for its version would run it.
     install_server(&bin, "rust-analyzer", Some(&trace));
     let file = workspace.write("main.rs", "fn shared() {}\n");
-    let result = check_with(&Daemon::new(), Some(&bin), &file);
-    assert!(!trace.exists(), "{result}");
+    let daemon = Daemon::new();
+    let request = daemon.start_from(Some(&bin), "lsp/outline", json!({ "file": file }));
+    let response = daemon.runtime.block_on(request).expect("request task");
+    assert!(!trace.exists(), "{response:?}");
 }
 
 fn cargo_of_the_workspace_is_not_run() {
-    let (workspace, tools) = Workspace::rust("compiles");
-    workspace.write("lib.rs", "fn shared() {}\n");
+    let workspace = Workspace::cargo();
     let trace = workspace.outside("was-run");
     let bin = workspace.root().join("tools");
     // Rust only starts `.exe` files by a bare name, and this binary leaves its trace itself.
     install_cargo(&bin);
     let own_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = [bin, tools]
-        .into_iter()
-        .chain(std::env::split_paths(&own_path));
+    let path = std::iter::once(bin).chain(std::env::split_paths(&own_path));
+    let path = std::env::join_paths(path).expect("join PATH");
     let cli = Cli::new(&workspace);
-    let output = cli
-        .command(&["check", "."])
-        .env("PATH", std::env::join_paths(path).expect("join PATH"))
-        .env("FASTLSP_TEST_TRACE", &trace)
-        .output()
-        .expect("run fastlsp");
-    assert!(!trace.exists(), "{output:?}");
+    let check = |target: &str| {
+        cli.command(&["check", target])
+            .env("PATH", &path)
+            .env("FASTLSP_TEST_TRACE", &trace)
+            .output()
+            .expect("run fastlsp")
+    };
+    for target in ["src/lib.rs", "."] {
+        let output = check(target);
+        assert!(!trace.exists(), "{output:?}");
+        // The installed one was run instead.
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    }
+    cli.trust(workspace.root());
+    let output = check("src/lib.rs");
+    assert!(trace.exists(), "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
 /// Installs this binary as `cargo`.
@@ -250,7 +264,8 @@ fn workspaces_cannot_provide_the_configuration_of_the_user() {
 
 /// Asking `rust-analyzer` for its version runs it as well.
 fn libraries_of_the_workspace_are_not_loaded() {
-    let (workspace, tools) = Workspace::rust("echo");
+    let (workspace, tools) = Workspace::rust("loads");
+    workspace.signal("finish-indexing");
     workspace.write("lib.rs", "fn shared() {}\n");
     let library = workspace.root().join("lib");
     fs::create_dir(&library).expect("create lib");
@@ -258,14 +273,14 @@ fn libraries_of_the_workspace_are_not_loaded() {
     let own_path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::iter::once(tools).chain(std::env::split_paths(&own_path));
     let cli = Cli::new(&workspace);
-    let mut check = cli.command(&["check", "lib.rs"]);
-    check
+    let mut outline = cli.command(&["outline", "lib.rs"]);
+    outline
         .env("PATH", std::env::join_paths(path).expect("join PATH"))
         .env("FASTLSP_TEST_DUMP", &dump);
     for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV"] {
-        check.env(name, &library);
+        outline.env(name, &library);
     }
-    let output = check.output().expect("run fastlsp");
+    let output = outline.output().expect("run fastlsp");
     let environment = fs::read_to_string(&dump).expect("rust-analyzer was asked");
     for name in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV"] {
         assert!(!environment.contains(name), "{name}: {output:?}");
@@ -401,6 +416,26 @@ fn servers_do_not_inherit_secrets() {
     assert_no_secrets(&environment);
     assert!(environment.contains("--cfg kept"), "{environment}");
     assert_searches_no_current_directory(&environment);
+}
+
+fn compilers_do_not_inherit_secrets() {
+    let workspace = Workspace::cargo();
+    let library = workspace.root().join("lib");
+    fs::create_dir(&library).expect("create lib");
+    let output = Cli::new(&workspace)
+        .command(&["check", "src/lib.rs"])
+        .envs(SECRETS.iter().copied())
+        .env("LD_PRELOAD", library.join("hook.so"))
+        .env("NODE_PATH", &library)
+        .output()
+        .expect("run fastlsp");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let environment = workspace.state("environment");
+    assert!(environment.contains("CARGO_PKG_NAME"), "{environment}");
+    assert_no_secrets(&environment);
+    for name in ["LD_PRELOAD", "NODE_PATH"] {
+        assert!(!environment.contains(name), "{environment}");
+    }
 }
 
 /// Windows programs that look for a command, such as `python`, try the project first by default.

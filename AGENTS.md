@@ -12,7 +12,8 @@ fastlsp is one Rust binary that keeps language servers running between calls. It
 | `src/tools/` | The four tools and `hook`: path confinement, requests, text and JSON output |
 | `src/mcp/stdio.rs` | MCP JSON-RPC loop and tool schema |
 | `src/daemon/client.rs` | Connects to the daemon and starts it on demand |
-| `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool |
+| `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool, checks of Rust (`compile.rs`) |
+| `src/daemon/cargo.rs` | Runs `cargo check` and tells what its result covers |
 | `src/daemon/registry.rs` | Built-in language servers, their discovery, `config.toml` and `fastlsp.toml` |
 | `src/daemon/trust.rs` | Which programs of a workspace may run |
 | `src/environment.rs` | Environment variables for the daemon and language servers |
@@ -20,7 +21,7 @@ fastlsp is one Rust binary that keeps language servers running between calls. It
 | `src/daemon/files.rs` | Reading files of a workspace, with a size limit |
 | `src/daemon/sync.rs`, `src/daemon/listing.rs` | Open documents, file watching, and the files in watched directories |
 | `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes and file watching (`windows.rs`), process trees (`processes.rs`) |
-| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), Rust compiler runs (`compiler.rs`), symbol lookup (`fuzzy.rs`) |
+| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), symbol lookup (`fuzzy.rs`) |
 | `src/stats/`, `src/ui/`, `src/bench/` | Local statistics, dashboard, `fastlsp bench` |
 | `src/install/`, `src/update.rs` | MCP client setup, self-update |
 | `src/error.rs` | `FastLspError` and `DaemonError` |

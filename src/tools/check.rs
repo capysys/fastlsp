@@ -51,6 +51,7 @@ impl CheckTarget {
             files_checked,
             files_total: self.skipped.total()
                 + self.units.iter().map(|unit| unit.files).sum::<usize>(),
+            package: None,
         }
     }
 }
@@ -127,7 +128,10 @@ pub async fn execute_check_on(
         (ScopeKind::File, [unit]) => {
             let mut summary = check_unit(backend, target, unit).await?;
             let checked = usize::from(summary.status != CheckStatus::Unavailable);
-            summary.scope = Some(target.scope(checked));
+            summary.scope = Some(CheckScope {
+                package: summary.package.take(),
+                ..target.scope(checked)
+            });
             Ok(summary)
         }
         _ => check_directory(backend, target).await,
@@ -311,6 +315,7 @@ pub fn failed_check(path: Option<&Path>, err: &FastLspError) -> DiagnosticsSumma
             path: path.display().to_string(),
             files_checked: 0,
             files_total: usize::from(kind == ScopeKind::File),
+            package: None,
         }),
         ..DiagnosticsSummary::default()
     };
@@ -373,7 +378,10 @@ fn format_status_line(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> Strin
 pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
     let path = format_path_display(Path::new(&scope.path), cwd);
     match scope.kind {
-        ScopeKind::File => format!("file {path} only"),
+        ScopeKind::File => match &scope.package {
+            Some(package) => format!("file {path} only, compiled with package {package}"),
+            None => format!("file {path} only"),
+        },
         ScopeKind::Directory => {
             let (checked, total) = (scope.files_checked, scope.files_total);
             format!("{checked} of {} in {path}", describe_files(total))
@@ -503,16 +511,23 @@ mod tests {
 
     #[test]
     fn only_a_complete_result_says_that_there_are_no_diagnostics() {
-        let text = |verdict| {
+        let text_for = |package: Option<&str>, verdict| {
             let mut summary = result(verdict, Vec::new());
             summary.scope = Some(CheckScope {
                 kind: ScopeKind::File,
                 path: "/repo/a.ts".to_string(),
                 files_checked: 1,
                 files_total: 1,
+                package: package.map(str::to_string),
             });
             format_check_text(&summary, Some(Path::new("/repo")))
         };
+        let text = |verdict| text_for(None, verdict);
+        assert_eq!(
+            text_for(Some("shop"), Verdict::complete()),
+            "No diagnostics.\n\
+             [status: complete | scope: file a.ts only, compiled with package shop]"
+        );
         assert_eq!(
             text(Verdict::complete()),
             "No diagnostics.\n[status: complete | scope: file a.ts only]"

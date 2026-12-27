@@ -407,8 +407,9 @@ fn detect_cold_checker(
         Language::Python => &[("basedpyright", &[]), ("pyright", &[])],
         Language::Go => &[("go", &["vet", "./..."])],
     };
+    let search = SearchPath::from_env(None);
     candidates.iter().find_map(|(name, args)| {
-        let mut checker = tool_command(name, lang, workspace_root, global)?;
+        let mut checker = tool_command(name, lang, workspace_root, global, &search)?;
         checker.args(*args);
         let label: Vec<&str> = std::iter::once(*name).chain(args.iter().copied()).collect();
         Some((label.join(" "), checker))

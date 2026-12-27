@@ -1,5 +1,6 @@
 //! The persistent daemon: shared state, language server sessions, and IPC serving.
 //!
+//! - `compile`: checks of Rust code with Cargo
 //! - `config`: runtime configuration and its defaults
 //! - `lifecycle`: startup, listener, watchdog and shutdown
 //! - `connection`: handshake and concurrent requests of one client
@@ -7,6 +8,7 @@
 //! - `documents`: path confinement and document synchronization
 //! - `pool` and `session`: warm language servers and their eviction
 
+mod compile;
 mod config;
 mod connection;
 mod documents;
@@ -21,6 +23,7 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 
+use self::compile::CargoReports;
 use self::pool::SessionPool;
 use self::session::ToolchainIds;
 use crate::daemon::logger::FileLogger;
@@ -45,6 +48,7 @@ pub struct DaemonState {
     last_activity: Mutex<Instant>,
     pool: Mutex<SessionPool>,
     toolchains: Mutex<ToolchainIds>,
+    cargo_reports: CargoReports,
     shutdown_tx: watch::Sender<bool>,
     connections_accepted: AtomicU64,
     open_connections: watch::Sender<usize>,
@@ -62,6 +66,7 @@ impl DaemonState {
         let state = Arc::new(Self {
             pool: Mutex::new(SessionPool::new(config.max_workspaces)),
             toolchains: Mutex::default(),
+            cargo_reports: Mutex::default(),
             config,
             logger,
             started_at: now,

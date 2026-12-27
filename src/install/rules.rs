@@ -1,8 +1,9 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::Result;
-use crate::install::backup_path;
+use crate::install::files::{apply_edit, ConfigUpdate, FileEdit};
+
+pub use crate::install::files::ConfigAction as RulesAction;
 
 /// Start sentinel wrapping the reversible `fastlsp` behavioral rules block.
 pub const RULES_START_MARKER: &str = "<!-- fastlsp:start -->";
@@ -23,23 +24,6 @@ Prefer `fastlsp` MCP tools over whole-project type-checks between edits and over
 - Use `outline` to inspect file structure and line ranges before reading large source files.\n\
 {RULES_END_MARKER}"
     )
-}
-
-/// Outcome of modifying a client behavioral rules file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RulesAction {
-    Created,
-    Updated,
-    Removed,
-    Unchanged,
-}
-
-/// Detailed outcome of a rules file update, including an optional unified diff preview.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RulesUpdate {
-    pub action: RulesAction,
-    pub backup: Option<PathBuf>,
-    pub diff: Option<String>,
 }
 
 /// Injects or updates the reversible `fastlsp` rules block inside `existing`.
@@ -93,79 +77,13 @@ pub fn remove_rules_block(existing: &str) -> (String, bool) {
     (rebuilt, true)
 }
 
-/// Applies rules block injection or removal on disk, creating `<file>.fastlsp.bak`
-/// before modifying any existing file (unless `dry_run` is true).
-pub fn apply_rules_file(path: &Path, uninstall: bool, dry_run: bool) -> Result<RulesUpdate> {
-    let existed = path.is_file();
-    let original = if existed {
-        fs::read_to_string(path)?
-    } else {
-        if uninstall {
-            return Ok(RulesUpdate {
-                action: RulesAction::Unchanged,
-                backup: None,
-                diff: None,
-            });
-        }
-        String::new()
+/// Adds the rules block to a file, or removes it. See [`apply_edit`].
+pub fn apply_rules_file(path: &Path, uninstall: bool, dry_run: bool) -> Result<ConfigUpdate> {
+    let edit = FileEdit {
+        add: |text| Ok(inject_rules_block(text)),
+        remove: |text| Ok(remove_rules_block(text)),
     };
-
-    let (updated, changed) = if uninstall {
-        remove_rules_block(&original)
-    } else {
-        inject_rules_block(&original)
-    };
-
-    if !changed {
-        return Ok(RulesUpdate {
-            action: RulesAction::Unchanged,
-            backup: None,
-            diff: None,
-        });
-    }
-
-    let action = if uninstall {
-        RulesAction::Removed
-    } else if existed {
-        RulesAction::Updated
-    } else {
-        RulesAction::Created
-    };
-
-    let planned_backup = if existed {
-        Some(backup_path(path))
-    } else {
-        None
-    };
-
-    let diff = Some(crate::install::render_unified_diff(
-        path, existed, &original, &updated,
-    ));
-
-    if dry_run {
-        return Ok(RulesUpdate {
-            action,
-            backup: planned_backup,
-            diff,
-        });
-    }
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    if let Some(ref bak) = planned_backup {
-        fs::copy(path, bak)?;
-    }
-
-    fs::write(path, updated)?;
-    Ok(RulesUpdate {
-        action,
-        backup: planned_backup,
-        diff,
-    })
+    apply_edit(path, &edit, uninstall, dry_run)
 }
 
 #[cfg(test)]

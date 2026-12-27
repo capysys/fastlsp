@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+use super::compile::CompilerQuery;
 use super::documents::SyncedDocument;
 use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
@@ -24,7 +25,9 @@ use crate::ipc::{
     DAEMON_STOPPING_CODE, PING_METHOD,
 };
 use crate::lsp::client::LspClient;
-use crate::lsp::diagnostics::{DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP};
+use crate::lsp::diagnostics::{
+    DiagnosticsStore, DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP,
+};
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
 use crate::lsp::readiness::{LoadedAnswer, QueryScope};
 use crate::lsp::settle::DiagnosticsTarget;
@@ -38,7 +41,7 @@ const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 const WATCHER_DELAY: Duration = Duration::from_millis(20);
 
 /// Checks repeated because files changed in the meantime.
-const MAX_CHECK_ATTEMPTS: usize = 3;
+pub(super) const MAX_CHECK_ATTEMPTS: usize = 3;
 
 /// Active workspace snapshot reported by `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +204,7 @@ impl DaemonState {
             "pid": own_pid,
             "rss_bytes": own_memory,
             "binary_version": crate::BINARY_VERSION,
+            "binary_path": std::env::current_exe().ok().map(|path| display_path(&path)),
             "protocol_version": crate::PROTOCOL_VERSION,
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "connections_accepted": self.connections_accepted.load(Ordering::Relaxed),
@@ -221,6 +225,20 @@ impl DaemonState {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let directory = optional_path_param(&req.params, "directory");
+        if Language::from_path(Path::new(required_str_param(&req.params, "file")?))?
+            == Language::Rust
+        {
+            let (file, workspace_root) = requested_file(req)?;
+            let (file, project) = self.locate_file(file, workspace_root).await?;
+            let query = CompilerQuery {
+                project,
+                file,
+                directory,
+                whole_workspace: workspace_wide,
+            };
+            let summary = self.check_compiled(query, &ClientContext::of(req)).await?;
+            return Ok(serde_json::to_value(summary)?);
+        }
         // The operating system reports a change a moment after it was made.
         tokio::time::sleep(WATCHER_DELAY).await;
 
@@ -230,8 +248,6 @@ impl DaemonState {
         loop {
             attempt += 1;
             let document = self.sync_requested_file(req, watch).await?;
-            // Only now, because the file may have been edited until it was read.
-            let synced_at = Instant::now();
             let SyncedDocument {
                 session,
                 uri,
@@ -246,29 +262,26 @@ impl DaemonState {
                 version: snapshot.version,
                 push_baseline: snapshot.push_baseline,
                 sent_at: snapshot.sent_at,
-                synced_at,
                 workspace_wide,
             };
             let wait = self.config.wait_limits.for_diagnostics(client.language());
-            let settled = client.settle_diagnostics(&target, &wait).await?;
+            let verdict = client.settle_diagnostics(&target, &wait).await?;
             let query = match &directory {
                 Some(directory) => QueryTarget::Directory(directory),
                 None if workspace_wide => QueryTarget::Workspace,
                 None => QueryTarget::File(uri),
             };
-            let mut summary = summarize(client, query, settled.verdict.clone())?;
+            let mut summary = summarize(&*client.lock_diagnostics()?, false, query, verdict);
 
             if summary.is_complete() {
                 // Looks for edits after reading the diagnostics, so that none in between is missed.
-                let changed =
-                    has_changed(&document, &mut known_changes).await || !settled.is_current(client);
+                let changed = has_changed(&document, &mut known_changes).await;
                 if changed && attempt < MAX_CHECK_ATTEMPTS && started.elapsed() < wait.cold_start {
                     continue;
                 }
                 if changed {
                     summary.set_verdict(Verdict::stale("files kept changing during the check"));
-                } else if client.language() != Language::Rust && !session.watches_files() {
-                    // The Rust compiler reads all files itself, others may work with old ones.
+                } else if !session.watches_files() {
                     summary.set_verdict(Verdict::stale(
                         "changes of other files go unnoticed because they cannot be watched",
                     ));
@@ -373,19 +386,10 @@ impl DaemonState {
         req: &IpcRequest,
         watch: &HangWatch,
     ) -> Result<SyncedDocument> {
-        let file = required_str_param(&req.params, "file")?;
-        // Guessing it from the file would let a link in the path move it.
-        let workspace_root = optional_path_param(&req.params, "workspace_root")
-            .ok_or(DaemonError::MissingParameter("workspace_root"))?;
-        if !workspace_root.is_absolute() {
-            return Err(FastLspError::SecurityPolicy(format!(
-                "workspace root '{}' is not an absolute path",
-                workspace_root.display()
-            )));
-        }
-        let (state, file) = (Arc::clone(self), PathBuf::from(file));
+        let (file, workspace_root) = requested_file(req)?;
+        let state = Arc::clone(self);
         let client = ClientContext::of(req);
-        let open = async move { state.open_session(&file, &workspace_root, &client).await };
+        let open = async move { state.open_session(file, workspace_root, &client).await };
         let (session, file) = tokio::spawn(open)
             .await
             .map_err(DaemonError::BackgroundTask)??;
@@ -431,16 +435,16 @@ async fn has_changed(
 }
 
 /// Collects the diagnostics for `target` and takes into account what errors in other files mean
-/// for them.
-fn summarize(
-    client: &LspClient,
+/// for them. That only makes sense if `store` contains the errors `of_compiler`: language servers
+/// only report on open files, so what they know about the rest is accidental.
+pub(super) fn summarize(
+    store: &DiagnosticsStore,
+    of_compiler: bool,
     target: QueryTarget<'_>,
     mut verdict: Verdict,
-) -> Result<DiagnosticsSummary> {
-    let store = client.lock_diagnostics()?;
+) -> DiagnosticsSummary {
     let mut summary = store.query(target, MAX_DIAGNOSTICS_CAP);
-    // Other servers only report on open files, so what they know about the rest is accidental.
-    if client.language() == Language::Rust {
+    if of_compiler {
         let errors = store.errors_outside(target);
         summary.errors_elsewhere = errors.len();
         summary.first_error_elsewhere = errors.first().map(|error| (*error).clone());
@@ -454,7 +458,23 @@ fn summarize(
         }
     }
     summary.set_verdict(verdict);
-    Ok(summary)
+    summary
+}
+
+/// Returns the `file` and `workspace_root` parameters.
+fn requested_file(req: &IpcRequest) -> Result<(PathBuf, PathBuf)> {
+    let file = required_str_param(&req.params, "file")?;
+    // Guessing it from the file would let a link in the path move it.
+    let workspace_root = optional_path_param(&req.params, "workspace_root")
+        .ok_or(DaemonError::MissingParameter("workspace_root"))?;
+    if workspace_root.is_absolute() {
+        Ok((PathBuf::from(file), workspace_root))
+    } else {
+        Err(FastLspError::SecurityPolicy(format!(
+            "workspace root '{}' is not an absolute path",
+            workspace_root.display()
+        )))
+    }
 }
 
 /// Returns true if the file belongs to a test, benchmark or example, on which no other crate

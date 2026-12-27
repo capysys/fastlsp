@@ -7,18 +7,14 @@ use tokio::time::timeout;
 use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
 use crate::lsp::client::LspClient;
-use crate::lsp::compiler::CompilerResults;
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
-use crate::lsp::verdict::{CheckStatus, Verdict};
+use crate::lsp::verdict::Verdict;
 
 /// Extra time for a push that trails a pull response or the end of background work.
 const TRAILING_PUSH_GRACE: Duration = Duration::from_millis(250);
 
 /// Limit on pulls repeated for refresh requests, in case a server answers every pull with one.
 const MAX_REFRESH_PULLS: usize = 5;
-
-/// Code of the diagnostic of `rust-analyzer` for a file outside every module tree.
-const UNLINKED_FILE: &str = "unlinked-file";
 
 /// Limit for the first sign of life from a server that has not said anything about loading.
 const SILENT_SERVER_LIMIT: Duration = Duration::from_secs(5);
@@ -81,29 +77,8 @@ pub struct DiagnosticsTarget<'a> {
     /// Diagnostics store revision read just before `version` was sent.
     pub push_baseline: u64,
     pub sent_at: Instant,
-    /// When all known changes had been sent. A compiler run has to begin later to cover them.
-    pub synced_at: Instant,
     /// Also wait for background work to finish, since it may cover any file.
     pub workspace_wide: bool,
-}
-
-/// The end of the wait for diagnostics. Read them before dropping this: until then, no other
-/// request makes the compiler run again, which would withdraw them.
-pub struct Settled<'a> {
-    pub verdict: Verdict,
-    compiler: Option<CompilerResults<'a>>,
-}
-
-impl Settled<'_> {
-    /// Returns false if the server has loaded the project again and dropped the results of the
-    /// compiler, or is about to.
-    pub fn is_current(&self, client: &LspClient) -> bool {
-        self.compiler.as_ref().is_none_or(|results| {
-            let progress = client.progress();
-            results.generation == Some(progress.generation())
-                && !progress.is_loading(QueryScope::File)
-        })
-    }
 }
 
 /// Result of the latest request for diagnostics.
@@ -265,10 +240,7 @@ impl LspClient {
         &self,
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
-    ) -> Result<Settled<'_>> {
-        if self.language() == Language::Rust {
-            return self.settle_compiled(target, wait).await;
-        }
+    ) -> Result<Verdict> {
         let mut verdict = self.settle_analyzed(target, wait).await?;
         if verdict.is_complete() {
             if let Some(problem) = self.config_problem(target.uri).await? {
@@ -279,68 +251,7 @@ impl LspClient {
                 verdict = Verdict::partial(problem);
             }
         }
-        Ok(Settled {
-            verdict,
-            compiler: None,
-        })
-    }
-
-    /// Waits for the compiler, whose errors the language server only passes on.
-    async fn settle_compiled(
-        &self,
-        target: &DiagnosticsTarget<'_>,
-        wait: &DiagnosticsWait,
-    ) -> Result<Settled<'_>> {
-        if !self.capabilities().runs_compiler {
-            let mut verdict = self.settle_analyzed(target, wait).await?;
-            if verdict.is_complete() {
-                verdict = Verdict::partial(
-                    "this language server does not tell whether the compiler has run",
-                );
-            }
-            return Ok(Settled {
-                verdict,
-                compiler: None,
-            });
-        }
-
-        let deadline = Instant::now() + wait.cold_start;
-        let results = self.run_compiler(target.synced_at, deadline).await?;
-        let verdict = results.verdict.clone();
-        let settled = |verdict| Settled {
-            verdict,
-            compiler: Some(results),
-        };
-        // The own analysis of the server adds what the compiler leaves to it, such as code that
-        // is not part of any crate.
-        let mut refreshes;
-        let mut pulls = 0;
-        loop {
-            refreshes = self.diagnostic_refreshes();
-            self.refresh_pull(target.uri).await?;
-            pulls += 1;
-            if self.diagnostic_refreshes() == refreshes || pulls >= MAX_REFRESH_PULLS {
-                break;
-            }
-        }
-
-        let store = self.lock_diagnostics()?;
-        if !target.workspace_wide && store.has_pulled_code(target.uri, UNLINKED_FILE) {
-            return Ok(settled(Verdict::partial(
-                "the file is not part of any crate, so the compiler does not see it",
-            )));
-        }
-        let reported_before = store.has_push_items(target.uri)
-            && !store.has_fresh_push(target.uri, target.push_baseline, target.version);
-        Ok(settled(match verdict.reason {
-            Some(reason) if verdict.status == CheckStatus::Partial && reported_before => {
-                Verdict::stale(reason)
-            }
-            reason => Verdict {
-                status: verdict.status,
-                reason,
-            },
-        }))
+        Ok(verdict)
     }
 
     /// Returns why the server analyzes the project under other rules than its command line
@@ -511,6 +422,7 @@ impl LspClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::verdict::CheckStatus;
 
     const WAIT: DiagnosticsWait = DiagnosticsWait {
         push: Duration::from_secs(2),

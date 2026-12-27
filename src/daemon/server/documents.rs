@@ -1,12 +1,12 @@
 //! Path confinement and synchronization of requested files with their language server.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use super::session::{ClientContext, SessionLease};
+use super::session::{run_blocking, ClientContext, SessionLease};
 use super::{lock, DaemonState};
 use crate::daemon::files::read_source_text;
 use crate::daemon::root::{
-    confine_path_to_workspace, is_path_within_root, resolve_workspace, Language,
+    confine_path_to_workspace, is_path_within_root, resolve_workspace, Language, WorkspaceKey,
 };
 use crate::daemon::sync::{FileSnapshot, SyncAction};
 use crate::error::{FastLspError, Result};
@@ -39,30 +39,41 @@ impl DaemonState {
     /// confinement. Returns the canonical path as well.
     pub(super) async fn open_session(
         &self,
-        file_path: &Path,
-        workspace_root: &Path,
+        file: PathBuf,
+        workspace_root: PathBuf,
         client: &ClientContext,
     ) -> Result<(SessionLease, PathBuf)> {
-        let canonical_file = match confine_path_to_workspace(file_path, workspace_root) {
-            Err(err @ FastLspError::FileNotFound(_)) => {
-                // The requested file is gone, and a server may still have it open.
-                self.close_deleted_documents();
-                return Err(err);
-            }
-            other => other?,
-        };
-        let workspace = resolve_workspace(&canonical_file)?;
-        if !is_path_within_root(&canonical_file, &workspace.manifest_root) {
-            return Err(FastLspError::SecurityPolicy(format!(
-                "path '{}' resolves outside resolved workspace manifest root '{}'",
-                file_path.display(),
-                workspace.manifest_root.display()
-            )));
-        }
-
-        let key = self.session_key(workspace, client).await?;
+        let (file, project) = self.locate_file(file, workspace_root).await?;
+        let key = self.session_key(project, client).await?;
         let session = self.acquire_session(&key, client).await?;
-        Ok((session, canonical_file))
+        Ok((session, file))
+    }
+
+    /// Returns the canonical path of `file`, which must not lead out of `workspace_root`, and the
+    /// project it belongs to.
+    pub(super) async fn locate_file(
+        &self,
+        file: PathBuf,
+        workspace_root: PathBuf,
+    ) -> Result<(PathBuf, WorkspaceKey)> {
+        let located = run_blocking(move || {
+            let canonical = confine_path_to_workspace(&file, &workspace_root)?;
+            let project = resolve_workspace(&canonical)?;
+            if is_path_within_root(&canonical, &project.manifest_root) {
+                return Ok((canonical, project));
+            }
+            Err(FastLspError::SecurityPolicy(format!(
+                "path '{}' resolves outside resolved workspace manifest root '{}'",
+                file.display(),
+                project.manifest_root.display()
+            )))
+        });
+        let located = located.await;
+        if matches!(located, Err(FastLspError::FileNotFound(_))) {
+            // The requested file is gone, and a server may still have it open.
+            self.close_deleted_documents();
+        }
+        located
     }
 
     /// Synchronizes `canonical_file`, other disk edits and watched file events.

@@ -73,7 +73,7 @@ impl ClientContext {
         }
     }
 
-    fn search_path(&self) -> SearchPath {
+    pub(super) fn search_path(&self) -> SearchPath {
         SearchPath::from_env(self.path.as_deref()).with_env(self.env.clone())
     }
 }

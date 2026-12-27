@@ -8,7 +8,7 @@ use std::process::Stdio;
 use serde::Deserialize;
 
 use crate::daemon::files::{read_source_text, MAX_FILE_BYTES};
-use crate::daemon::registry::{load_user_config, tool_command};
+use crate::daemon::registry::{load_user_config, tool_command, SearchPath};
 use crate::daemon::root::{
     canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_file_on_disk,
     is_linked_worktree, is_source_in_output, resolve_workspace, Language,
@@ -242,8 +242,8 @@ fn keep_text_files(candidates: Vec<PathBuf>, found: &mut SourceFiles) {
 
 /// Splits `files` into requests that together cover all of them.
 ///
-/// Servers other than `rust-analyzer` only report on the files they are asked about, while one
-/// run of the Rust compiler covers a whole Cargo workspace.
+/// Language servers only report on the files they are asked about, while one run of Cargo covers a
+/// whole workspace.
 pub fn plan_check(files: &[PathBuf]) -> Vec<CheckUnit> {
     let mut units = Vec::new();
     let mut packages: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
@@ -295,7 +295,8 @@ fn workspace_members(package: &Path) -> HashSet<PathBuf> {
     }
     // Whatever is wrong with the configuration is reported as soon as a server is started.
     let global = load_user_config().unwrap_or_default();
-    let Some(mut cargo) = tool_command("cargo", Language::Rust, package, &global) else {
+    let search = SearchPath::from_env(None);
+    let Some(mut cargo) = tool_command("cargo", Language::Rust, package, &global, &search) else {
         return HashSet::new();
     };
     cargo

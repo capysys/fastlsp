@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use fastlsp::lsp::uri::display_path;
 use fastlsp::tools::INDEXING_WARNING;
 use serde_json::{json, Value};
-use support::{wait_until, Cli, Daemon, Workspace};
+use support::{install_server, wait_until, Cli, Daemon, Workspace};
 
 const TESTS: &[(&str, fn())] = &[
     (
@@ -74,6 +74,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "doctor_reports_installed_servers",
         doctor_reports_installed_servers,
+    ),
+    (
+        "doctor_tells_which_programs_run",
+        doctor_tells_which_programs_run,
     ),
 ];
 
@@ -429,6 +433,62 @@ fn status_is_an_alias_of_the_daemon_option() {
         let path = path.as_str().expect("path");
         assert!(!path.starts_with(r"\\?\"), "{path}");
     }
+}
+
+fn doctor_tells_which_programs_run() {
+    let (workspace, tools) = Workspace::rust("echo");
+    let cli = Cli::new(&workspace);
+    let own_path = std::env::var_os("PATH").unwrap_or_default();
+    let doctor = |first: &Path, args: &[&str]| {
+        let dirs = [first.to_path_buf(), tools.clone()];
+        let dirs = dirs.into_iter().chain(std::env::split_paths(&own_path));
+        let path = std::env::join_paths(dirs).expect("join PATH");
+        let mut command = cli.command(&[&["doctor"], args].concat());
+        let command = command
+            .env("PATH", path)
+            .env("FASTLSP_NO_UPDATE_CHECK", "1");
+        let output = command.output().expect("run doctor");
+        assert!(output.status.success(), "{output:?}");
+        stdout(&output)
+    };
+    let this = Path::new(env!("CARGO_BIN_EXE_fastlsp"));
+    let own_dir = this.parent().expect("parent");
+    let started = cli.run(&["daemon"]);
+    assert!(started.status.success(), "{started:?}");
+
+    let text = doctor(own_dir, &[]);
+    assert!(text.contains("\nOn PATH:        this binary\n"), "{text}");
+    assert!(text.contains(", this binary\n"), "{text}");
+    let json = || serde_json::from_str::<Value>(&doctor(own_dir, &["--json"])).expect("JSON");
+    let of_rust = |report: &Value| -> Vec<Value> {
+        let tools = report["in_use"].as_array().expect("programs");
+        let of_rust = tools.iter().filter(|tool| tool["language"] == "rust");
+        of_rust.cloned().collect()
+    };
+    let programs = of_rust(&json());
+    let names: Vec<_> = programs.iter().map(|tool| &tool["name"]).collect();
+    assert_eq!(names, ["rust-analyzer", "cargo"]);
+    let server = programs[0]["path"].as_str().expect("path");
+    assert!(Path::new(server).starts_with(&tools), "{server}");
+
+    // Another installation comes first.
+    let other = workspace.outside("other");
+    install_server(&other, "fastlsp", None);
+    let text = doctor(&other, &[]);
+    assert!(
+        text.contains("(another binary, which clients start"),
+        "{text}"
+    );
+
+    // Whoever looks for the reason of an error finds it here as well.
+    workspace.write(
+        "fastlsp.toml",
+        "[servers.rust]\nprest = \"rust-analyzer\"\n",
+    );
+    let programs = of_rust(&json());
+    assert_eq!(programs.len(), 1);
+    let problem = programs[0]["problem"].as_str().expect("problem");
+    assert!(problem.contains("unknown key 'prest'"), "{problem}");
 }
 
 fn doctor_reports_installed_servers() {

@@ -61,27 +61,27 @@ Reports up to 20 diagnostics, errors first. `PATH` is a file or a directory and 
 
 ```text
 $ fastlsp check src/lib.rs
-[error] src/lib.rs:6:5 (E0308) expected String, found u32
-[status: complete | scope: file src/lib.rs only]
+[error] src/lib.rs:6:5 (E0308) mismatched types expected `String`, found `u32`
+[status: complete | scope: file src/lib.rs only, compiled with package shop]
 
 $ fastlsp check src/lsp/encoding.rs
 No diagnostics.
-[status: complete | scope: file src/lsp/encoding.rs only]
+[status: complete | scope: file src/lsp/encoding.rs only, compiled with package fastlsp]
 ```
 
 With `--json`, the result has the fields `diagnostics`, `total_count`, `truncated_count`, `overflow_notice`, `status`, `reason`, `scope`, `errors_elsewhere`, `first_error_elsewhere`, `indexing` and `skipped_files`. Each diagnostic has `uri`, `range`, `severity` (`error`, `warning`, `information` or `hint`), `code`, `source` and `message`. Lines and columns in `range` start at 0. Those in text output start at 1.
 
-A directory is checked file by file. If some could not be checked, the status is `partial` and names the reason. For Rust, every check waits for the compiler, and a line such as `[note: 2 errors in other files, first [error] ...]` points to errors outside the scope.
+A directory is checked file by file. If some could not be checked, the status is `partial` and names the reason. For Rust, every check runs `cargo check` for the package of the file, or for the workspace if `PATH` is a directory. Check a directory after changing something that other packages use. A line such as `[note: 2 errors in other files, first [error] ...]` points to errors outside the scope.
 
 For automatic checks after an edit, `fastlsp hook --file <FILE>` prints its status and the errors of the file:
 
 ```text
 $ fastlsp hook --file src/lib.rs
-[fastlsp] complete: 1 error in src/lib.rs (only this file)
-  L6:5 expected String, found u32
+[fastlsp] complete: 1 error in src/lib.rs (only this file, compiled with package shop)
+  L6:5 mismatched types expected `String`, found `u32`
 ```
 
-It never stays silent. Without a line that starts with `[fastlsp] complete: no errors`, the file is not known to be clean. The exit codes are those of `check`.
+It never stays silent. Without a line that starts with `[fastlsp] complete: no errors`, the file is not known to be clean. The exit codes are those of `check`. After 40 seconds without an answer, it says that there is no verdict and exits with 3. `--max-wait <SECONDS>` changes the time.
 
 ## impact
 
@@ -148,19 +148,27 @@ src/lsp/encoding.rs:
 
 `fastlsp doctor [--json]`
 
-Shows which language servers were found and where, the state of the daemon and the log directory. Shortened, with a generic home directory:
+Shows which language servers were found and where, which program runs for each language in the current directory, the state of the daemon and the log directory. Shortened, with a generic home directory:
 
 ```text
 $ fastlsp doctor
-fastlsp doctor v0.7.0 (protocol v1)
+fastlsp doctor v0.7.2 (protocol v1)
+This binary:    /home/me/.cargo/bin/fastlsp
+On PATH:        this binary
 ...
 Daemon status:  stopped
 
 Language Servers:
   [MISSING] pyright                      (python               ) -> binary 'pyright-langserver' not found; install: npm install -g pyright
   [OK]      rust-analyzer                (rust                 ) -> /home/me/.cargo/bin/rust-analyzer [PATH]
+
+Runs for files in /home/me/shop:
+  rust       rust-analyzer -> /home/me/.cargo/bin/rust-analyzer [PATH]
+  rust       cargo -> /home/me/.cargo/bin/cargo [PATH], for check
 ```
 
+- `On PATH:` and `Daemon status:` name another `fastlsp` binary if that is what clients or the daemon use. `fastlsp stop` ends an outdated daemon.
+- `Runs for files in <directory>:` also shows mistakes in the `fastlsp.toml` of the project.
 - `Daemon status:  stopped` is normal. The next call starts the daemon.
 - `[MISSING]` only matters for the languages of the project, and one server per language is enough. Ask before you install one.
 - `not run: <path>` names a server that comes with the project. It, the project's own TypeScript version and its Python environment are only used if the user lists the project in `trusted_workspaces` of the global configuration. A `partial` check can have the same cause. This is the decision of the user: ask, and do not edit that file yourself.

@@ -213,6 +213,11 @@ mod tests {
             .unwrap();
     }
 
+    /// Parameters of a check that takes a moment before it fails for lack of a workspace.
+    fn slow_check() -> serde_json::Value {
+        json!({ "file": "main.ts" })
+    }
+
     async fn receive_error(client: &mut DuplexStream) -> (u64, String) {
         let response: IpcResponse = read_frame(client).await.unwrap().unwrap();
         (response.id, response.error.unwrap().message)
@@ -224,7 +229,7 @@ mod tests {
         let (state, _shutdown) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
         let mut client = connect(&state).await;
         for id in 0..REQUESTS {
-            send(&mut client, id, "lsp/check", json!({})).await;
+            send(&mut client, id, "lsp/check", slow_check()).await;
         }
         send(&mut client, REQUESTS, PING_METHOD, json!({})).await;
         let mut answered = 0;
@@ -244,8 +249,7 @@ mod tests {
         let mut ours = connect(&state).await;
         let mut theirs = connect(&state).await;
 
-        // Takes a moment before it fails for lack of a file.
-        send(&mut ours, 7, "lsp/check", json!({})).await;
+        send(&mut ours, 7, "lsp/check", slow_check()).await;
         send(&mut theirs, 1, CANCEL_METHOD, json!({ "id": 7 })).await;
         send(&mut theirs, 2, PING_METHOD, json!({})).await;
         let pong: IpcResponse = read_frame(&mut theirs).await.unwrap().unwrap();
@@ -254,7 +258,7 @@ mod tests {
         assert_eq!(id, 7);
         assert!(message.contains("missing required parameter"), "{message}");
 
-        send(&mut ours, 8, "lsp/check", json!({})).await;
+        send(&mut ours, 8, "lsp/check", slow_check()).await;
         send(&mut ours, 9, CANCEL_METHOD, json!({ "id": 8 })).await;
         let (id, message) = receive_error(&mut ours).await;
         assert_eq!(id, 8);

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -17,7 +17,7 @@ use crate::daemon::root::{
 use crate::daemon::trust::{WithheldTools, WorkspaceTrust, VENV_DIRS};
 use crate::environment::{self, ClientEnv};
 use crate::error::{FastLspError, Result};
-use crate::lsp::uri::strip_windows_verbatim_prefix;
+use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
 
 /// Built-in trusted language server preset definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,8 +250,15 @@ fn string_list(name: &str, list: &Item) -> Result<Vec<String>> {
 /// one.
 pub fn load_repo_config(manifest_root: &Path, global: &GlobalConfig) -> Result<Option<RepoConfig>> {
     let root = enclosing_checkout(manifest_root).unwrap_or(manifest_root);
-    match read_text_within(root, &manifest_root.join("fastlsp.toml")) {
-        Ok(raw) => Ok(Some(parse_repo_config(&raw, global)?)),
+    let path = manifest_root.join("fastlsp.toml");
+    match read_text_within(root, &path) {
+        Ok(raw) => match parse_repo_config(&raw, global) {
+            Err(FastLspError::Config(problem)) => Err(FastLspError::Config(format!(
+                "{}: {problem}",
+                display_path(&path)
+            ))),
+            parsed => parsed.map(Some),
+        },
         Err(FastLspError::FileNotFound(_)) => Ok(None),
         // Ignoring it would start another server than the project asks for.
         Err(err) => Err(err),
@@ -273,6 +280,21 @@ pub struct RepoConfig {
 
 const ALWAYS_FORBIDDEN_KEYS: &[&str] = &["cmd", "exec", "shell", "args"];
 
+const REPO_CONFIG_KEYS: &[&str] = &["servers"];
+
+const SERVER_KEYS: &[&str] = &["preset", "binary", "command"];
+
+/// Rejects a key that would otherwise be ignored, so that a typo does not go unnoticed.
+fn verify_known_key(key: &str, table: &str, known: &[&str]) -> Result<()> {
+    if known.contains(&key) {
+        return Ok(());
+    }
+    Err(FastLspError::Config(format!(
+        "unknown key '{key}' {table}, expected {}",
+        known.join(", ")
+    )))
+}
+
 /// Parses and validates a repository `fastlsp.toml` against the anti-RCE policy.
 ///
 /// Security rules:
@@ -280,6 +302,8 @@ const ALWAYS_FORBIDDEN_KEYS: &[&str] = &["cmd", "exec", "shell", "args"];
 /// - Rejects any `command` or `binary` directive unless its normalized path is
 ///   explicitly present in `global.allowlisted_binaries`.
 /// - Only accepts known built-in presets in `preset = "..."`.
+///
+/// Anything else it does not know is an error as well.
 pub fn parse_repo_config(toml_str: &str, global: &GlobalConfig) -> Result<RepoConfig> {
     let doc = toml_str
         .parse::<DocumentMut>()
@@ -300,13 +324,23 @@ pub fn parse_repo_config(toml_str: &str, global: &GlobalConfig) -> Result<RepoCo
             })?;
             verify_allowlisted_binary(Path::new(raw), global)?;
         }
+        verify_known_key(key, "at the top level", REPO_CONFIG_KEYS)?;
     }
 
     let mut cfg = RepoConfig::default();
+    let languages: Vec<_> = BUILTIN_PRESETS
+        .iter()
+        .map(|preset| preset.languages[0].config_key())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
-    if let Some(servers_tbl) = doc.get("servers").and_then(Item::as_table) {
+    if let Some(servers) = doc.get("servers") {
+        let servers_tbl = servers
+            .as_table_like()
+            .ok_or_else(|| FastLspError::Config("[servers] must be a TOML table".to_string()))?;
         for (lang, entry) in servers_tbl.iter() {
-            let tbl = entry.as_table().ok_or_else(|| {
+            let tbl = entry.as_table_like().ok_or_else(|| {
                 FastLspError::Config(format!("[servers.{lang}] must be a TOML table"))
             })?;
 
@@ -316,7 +350,9 @@ pub fn parse_repo_config(toml_str: &str, global: &GlobalConfig) -> Result<RepoCo
                         "repository fastlsp.toml cannot specify '[servers.{lang}].{k}'"
                     )));
                 }
+                verify_known_key(k, &format!("in [servers.{lang}]"), SERVER_KEYS)?;
             }
+            verify_known_key(lang, "in [servers]", &languages)?;
 
             if let Some(cmd_item) = tbl.get("command").or_else(|| tbl.get("binary")) {
                 let raw_path = cmd_item.as_str().ok_or_else(|| {
@@ -701,6 +737,15 @@ impl<'a> ToolSearch<'a> {
             .find(|(exe, _)| preset.id != "rust-analyzer" || self.is_runnable_rust_analyzer(exe))
     }
 
+    /// Finds a tool that is not a language server.
+    fn locate_tool(&self, name: &str) -> Option<(PathBuf, ResolutionSource)> {
+        self.workspace
+            .iter()
+            .chain(&self.elsewhere)
+            .filter_map(|(dir, source)| Some((find_executable_in_dir(dir, name)?, *source)))
+            .find(|(exe, _)| self.trust.allows(exe))
+    }
+
     fn is_runnable_rust_analyzer(&self, exe: &Path) -> bool {
         let mut vars = self.environment();
         vars.push(("PATH".into(), self.path_env()));
@@ -905,15 +950,10 @@ pub fn tool_command(
     language: Language,
     dir: &Path,
     global: &GlobalConfig,
+    search: &SearchPath,
 ) -> Option<Command> {
-    let search = SearchPath::from_env(None);
-    let tools = ToolSearch::new(language, dir, global, &search);
-    let exe = tools
-        .workspace
-        .iter()
-        .chain(&tools.elsewhere)
-        .filter_map(|(dir, _)| find_executable_in_dir(dir, name))
-        .find(|exe| tools.trust.allows(exe))?;
+    let tools = ToolSearch::new(language, dir, global, search);
+    let (exe, _) = tools.locate_tool(name)?;
     let mut cmd = Command::new(exe);
     cmd.env_clear()
         .envs(tools.environment())
@@ -1075,6 +1115,65 @@ pub fn detect_installed_servers(dir: Option<&Path>, global: &GlobalConfig) -> Ve
         .collect()
 }
 
+/// The program that answers for files of a language in one directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolInUse {
+    pub language: &'static str,
+    /// Preset of the language server, or `cargo`, which `check` runs instead of one.
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ResolutionSource>,
+    /// Why there is none, such as a mistake in `fastlsp.toml`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Returns what runs for files in `dir` with the `PATH` of this process, taking into account the
+/// `fastlsp.toml` of the project.
+pub fn tools_in_use(dir: &Path, global: &GlobalConfig) -> Vec<ToolInUse> {
+    let search = SearchPath::from_env(None);
+    let mut tools = Vec::new();
+    for language in [
+        Language::TypeScript,
+        Language::Python,
+        Language::Rust,
+        Language::Go,
+    ] {
+        let root = language_root(dir, language);
+        let tool = |name: &str, path, source, problem| ToolInUse {
+            language: language.config_key(),
+            name: name.to_string(),
+            path,
+            source,
+            problem,
+        };
+        let server = load_repo_config(&root, global)
+            .and_then(|repo| resolve_server(language, &root, global, repo.as_ref(), &search));
+        let is_misconfigured = matches!(
+            server,
+            Err(FastLspError::Config(_) | FastLspError::SecurityPolicy(_))
+        );
+        tools.push(match server {
+            Ok(found) => {
+                let path = Some(found.executable);
+                tool(&found.preset_id, path, Some(found.source), None)
+            }
+            Err(err) => tool("none", None, None, Some(err.user_message())),
+        });
+        // A mistake in the configuration keeps `check` from running as well.
+        if language == Language::Rust && !is_misconfigured {
+            let cargo = ToolSearch::new(language, &root, global, &search).locate_tool("cargo");
+            tools.push(match cargo {
+                Some((path, source)) => tool("cargo", Some(path), Some(source), None),
+                None => tool("cargo", None, None, Some("not found on PATH".to_string())),
+            });
+        }
+    }
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,6 +1199,34 @@ args = ["--malicious"]
 "#;
         let err = parse_repo_config(malicious, &global).unwrap_err();
         assert!(matches!(err, FastLspError::SecurityPolicy(_)));
+    }
+
+    #[test]
+    fn unknown_keys_in_repo_config_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = GlobalConfig::default();
+        for (text, expected) in [
+            (
+                "[server.rust]\npreset = \"rust-analyzer\"\n",
+                "unknown key 'server' at the top level, expected servers",
+            ),
+            (
+                "[servers.javascript]\npreset = \"vtsls\"\n",
+                "unknown key 'javascript' in [servers], expected go, python, rust, typescript",
+            ),
+            (
+                "servers = { rust = { presett = \"rust-analyzer\" } }\n",
+                "unknown key 'presett' in [servers.rust], expected preset, binary, command",
+            ),
+            ("servers = 1\n", "[servers] must be a TOML table"),
+        ] {
+            let path = tmp.path().join("fastlsp.toml");
+            fs::write(&path, text).unwrap();
+            let err = load_repo_config(tmp.path(), &global).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains(&display_path(&path)), "{message}");
+        }
     }
 
     #[test]
