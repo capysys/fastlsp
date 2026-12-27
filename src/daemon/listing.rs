@@ -107,7 +107,8 @@ impl Listing {
             };
         }
         let mut files = Vec::new();
-        let mut is_known = true;
+        // What is behind a link is not known, whatever else was reported of the path.
+        let mut is_known = entry != Some(Entry::Link);
         for dir in below {
             let contents = self.dirs.remove(&dir).unwrap_or_default();
             self.len -= contents.entries.len();
@@ -200,5 +201,19 @@ mod tests {
         // It may be used for something else later.
         listing.add_dir(Path::new("r/feature"));
         assert_eq!(listing.remove(nested), Gone::Unknown);
+    }
+
+    #[test]
+    fn links_that_were_also_reported_unseen_are_unknown() {
+        let link = Path::new("r/link");
+        let mut replaced = listing(&["r"], &[("r/link", Entry::Link)]);
+        replaced.add_unseen(link);
+        assert_eq!(replaced.remove(link), Gone::Unknown, "link, then unseen");
+
+        let mut recreated = listing(&["r"], &[]);
+        recreated.add_unseen(link);
+        recreated.add(link, Entry::Link);
+        assert_eq!(recreated.remove(link), Gone::Unknown, "unseen, then link");
+        assert_eq!(recreated.len(), 1);
     }
 }
