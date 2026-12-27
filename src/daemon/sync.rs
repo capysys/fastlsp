@@ -509,11 +509,18 @@ impl ChangeRecorder {
                     !pending.overflowed
                 });
             }
-            // Gone again. If it was a directory, all that is known of it was reported.
+            // Gone again, maybe with the directory it is in. The end of that will be reported, but
+            // not that of the file.
             Err(_) => {
                 let mut listing = lock(&self.listing);
-                listing.add_dir(&path);
-                listing.mark_listed(&path);
+                if listing.is_in_ignored(&path) {
+                    return;
+                }
+                if is_output(&self.root, &path) {
+                    listing.add_unseen_dir(&path);
+                } else {
+                    listing.add_unseen(&path);
+                }
             }
         }
         if !is_output(&self.root, &path) {
@@ -978,6 +985,102 @@ mod tests {
             fs::rename(root.join("lib"), elsewhere.join("lib")).unwrap();
         });
         assert!(unnoticed.is_empty(), "{unnoticed:?}");
+    }
+
+    /// A recorder that has listed `root` and only hears of what it is told by the test.
+    fn recorder(root: &Path) -> ChangeRecorder {
+        let recorder = ChangeRecorder {
+            root: root.to_path_buf(),
+            pending: Arc::new(Mutex::new(PendingChanges::new(100))),
+            listing: Arc::default(),
+            worktrees: HashMap::new(),
+            worktrees_read_at: Instant::now(),
+        };
+        list_below(root, &recorder.listing, root, false, |_| true);
+        recorder
+    }
+
+    /// The watcher may be so late that the directory of a file it is told of is gone already.
+    #[test]
+    fn files_that_are_gone_before_the_watcher_looks_are_deleted() {
+        use DirectoryChange::{Created, Gone};
+        for (existing, drains) in [(true, false), (true, true), (false, false), (false, true)] {
+            for is_new_dir in [false, true] {
+                if existing && is_new_dir {
+                    continue;
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let root = fs::canonicalize(tmp.path()).unwrap();
+                let (lib, file) = (root.join("lib"), root.join("lib/a.py"));
+                if !is_new_dir {
+                    fs::create_dir(&lib).unwrap();
+                }
+                if existing {
+                    fs::write(&file, "").unwrap();
+                }
+                let mut recorder = recorder(&root);
+                // It was written and moved away with its directory since.
+                let _ = fs::remove_dir_all(&lib);
+                if is_new_dir {
+                    recorder.on_change(Created(lib.clone()));
+                }
+                recorder.on_change(Created(file.clone()));
+                if drains {
+                    // The server was told of the file.
+                    lock(&recorder.pending).by_path.clear();
+                }
+                recorder.on_change(Gone(lib));
+                let pending = lock(&recorder.pending);
+                let case = format!("existing {existing}, drains {drains}, new {is_new_dir}");
+                assert!(!pending.overflowed, "{case}");
+                assert!(pending.is_gone(&file), "{case}: {:?}", pending.by_path);
+            }
+        }
+    }
+
+    #[test]
+    fn looking_too_late_does_not_make_the_unknown_known() {
+        use DirectoryChange::{Created, Gone};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let lib = root.join("lib");
+        for (path, entry) in [("lib/linked", Some(Entry::Link)), ("lib/unread", None)] {
+            let mut recorder = recorder(&root);
+            {
+                let mut listing = lock(&recorder.listing);
+                listing.add_dir(&lib);
+                listing.mark_listed(&lib);
+                match entry {
+                    Some(entry) => listing.add(&root.join(path), entry),
+                    None => listing.add_dir(&root.join(path)),
+                }
+            }
+            recorder.on_change(Created(root.join(path)));
+            recorder.on_change(Gone(lib.clone()));
+            assert!(lock(&recorder.pending).overflowed, "{path}");
+        }
+    }
+
+    #[test]
+    fn looking_too_late_does_not_make_ignored_files_matter() {
+        use DirectoryChange::{Created, Gone};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["feature", "dist"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let git_file = root.join("feature/.git");
+        fs::write(git_file, "gitdir: /repo/.git/worktrees/feature").unwrap();
+        let mut recorder = recorder(&root);
+        for (dir, file) in [("feature", "feature/a.py"), ("dist", "dist/bundle.map")] {
+            fs::remove_dir_all(root.join(dir)).unwrap();
+            recorder.on_change(Created(root.join(file)));
+            recorder.on_change(Gone(root.join(dir)));
+            let pending = lock(&recorder.pending);
+            assert!(!pending.overflowed, "{dir}");
+            let file = pending.by_path.get(&root.join(file));
+            assert!(file.is_none(), "{dir}: {file:?}");
+        }
     }
 
     /// Or else tools that work with temporary files would make servers start over all the time.

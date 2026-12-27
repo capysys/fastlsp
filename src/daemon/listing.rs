@@ -58,6 +58,26 @@ impl Listing {
         self.dirs.entry(path.to_path_buf()).or_default();
     }
 
+    /// Adds something that was gone before anybody could see what it was: a file, or a directory
+    /// that had nothing in it but what is reported. What is known of it already remains true.
+    pub fn add_unseen(&mut self, path: &Path) {
+        let entry = match self.take_entry(path) {
+            Some(Entry::Link) => Entry::Link,
+            _ => Entry::File,
+        };
+        self.add(path, entry);
+        self.add_unseen_dir(path);
+    }
+
+    /// Like [`Self::add_unseen`], but it does not matter if it was a file.
+    pub fn add_unseen_dir(&mut self, path: &Path) {
+        let contents = self.dirs.entry(path.to_path_buf());
+        contents.or_insert_with(|| Contents {
+            is_listed: true,
+            ..Contents::default()
+        });
+    }
+
     /// Records that every entry of the directory was added.
     pub fn mark_listed(&mut self, dir: &Path) {
         self.dirs.entry(dir.to_path_buf()).or_default().is_listed = true;
@@ -114,7 +134,7 @@ impl Listing {
         Some(entry)
     }
 
-    fn is_in_ignored(&self, path: &Path) -> bool {
+    pub fn is_in_ignored(&self, path: &Path) -> bool {
         path.ancestors().skip(1).any(|dir| {
             let contents = dir.parent().and_then(|parent| self.dirs.get(parent));
             let entry = contents.zip(dir.file_name());

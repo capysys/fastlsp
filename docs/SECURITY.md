@@ -155,7 +155,7 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | Every request ends within its limit, 120 seconds by default (`FASTLSP_REQUEST_TIMEOUT_SECS`). | `requests_fail_within_their_limit`, `request_timeout_env_is_optional_and_clamped` |
 | A language server that hangs or stops reading is replaced. | `hung_servers_are_replaced`, `hung_servers_are_replaced_for_impatient_clients`, `servers_that_stop_reading_are_replaced`, `servers_that_stop_reading_are_replaced_for_impatient_clients` |
 | Work that nobody waits for anymore is cancelled in the language server. | `cancelled_calls_are_cancelled_in_the_language_server`, `requests_of_a_client_that_went_away_are_cancelled` |
-| If file changes are lost, the language server is replaced instead of answering for old files. Files in a directory that is moved away count as deleted. | `changes_are_never_lost_without_notice`, `files_in_directories_that_are_gone_are_deleted`, `deleted_files_do_not_hide_others_that_moved`, `files_in_new_directories_that_are_gone_again_are_deleted` |
+| If file changes are lost, the language server is replaced instead of answering for old files. Files in a directory that is moved away count as deleted. | `changes_are_never_lost_without_notice`, `files_in_directories_that_are_gone_are_deleted`, `deleted_files_do_not_hide_others_that_moved`, `files_in_new_directories_that_are_gone_again_are_deleted`, `files_that_are_gone_before_the_watcher_looks_are_deleted` |
 | A language server and its child processes end together. | `servers_end_with_their_helpers_but_without_each_other` |
 | On Windows and Linux, they end even if the daemon is killed. | `windows_servers_do_not_outlive_a_killed_daemon` (Windows), `linux_servers_do_not_outlive_a_killed_daemon` (Linux) |
 
