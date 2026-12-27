@@ -73,7 +73,7 @@ object = { version = "0.36.7", default-features = false, features = ["write_std"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # Its Windows backend loses changes without notice, see `DirectoryWatcher`.
-notify = "7"
+notify = "9"
 
 [dev-dependencies]
 tempfile = "3"
